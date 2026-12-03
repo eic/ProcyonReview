@@ -18,7 +18,7 @@ changes has been made; they are for the engine's maintainers.
 | Code repository | `runner/cli.py` `--repo` | `eic/Procyon` |
 | Specification repository | `runner/cli.py` `--roadmap-repo` / `--roadmap-dir` | `eic/ProcyonAnalyses` |
 | Rubric subset and order | `runner/cli.py` `--rubrics` | the list below |
-| Upstream source staging | `runner/cli.py` `--no-upstream` | set; there is no `lake-manifest.json` |
+| Upstream source staging | `runner/cli.py` `--no-upstream` | set; Procyon has no upstream dependency manifest to stage from |
 | Archive | `runner/cli.py` `--no-archive` | set until a Procyon data repository exists |
 | Auto-merge path prefix | `runner/review.py` `--merge-path-prefix`, `--merge-allow-file` | see item 6 |
 
@@ -44,7 +44,7 @@ correctness,reproducibility,scope,bias,statistics,reuse,attribution,systematics,
    run without `--rubrics` cannot dispatch rubrics that do not exist here.
 
 3. **The CI-status block.** `ci_status_block` (`runner/reviewers.py`, lines 214–226) tells
-   every agent that the commit "passed `lake build` and the axiom audit" and that "every proof
+   every agent that the commit passed the Lean build and the axiom audit, and that "every proof
    in this diff elaborates". For Procyon that text is false and would mislead the agents;
    `_common.md` here instructs them to rely on exactly what the block reports. The block must be
    built from the names and conclusions of the checks that ran on the reviewed head
@@ -64,12 +64,12 @@ correctness,reproducibility,scope,bias,statistics,reuse,attribution,systematics,
    need to be configuration.
 
 6. **What may auto-merge.** `--merge-path-prefix` takes one prefix (default `EpsilonEridani/`),
-   and `--merge-allow-file` and `--bump-guard` encode the Lake pins. Procyon's AI-owned paths
-   are two directories (`analyses/` and `procyon/`; see `[paths]` in the code repo's
-   `procyon.toml`), so the option must accept several prefixes. Its one guarded file is
+   and `--merge-allow-file` and `--bump-guard` encode EpsilonEridani's dependency pins. Procyon's
+   AI-owned paths are two directories (`analyses/` and `procyon/`; see `[paths]` in the code
+   repo's `procyon.toml`), so the option must accept several prefixes. Its one guarded file is
    `plans.lock`, whose forward-only rule is enforced by the code repo's own `build` check, so the
-   Lake-specific bump-guard logic must be optional. `runner/sweep.py` (`MERGE_PREFIX`, line 58)
-   and `runner/merge_from_scoreboard.py` (line 159) carry the same default.
+   EpsilonEridani-specific bump-guard logic must be optional. `runner/sweep.py` (`MERGE_PREFIX`,
+   line 58) and `runner/merge_from_scoreboard.py` (line 159) carry the same default.
 
 7. **The build check's name.** `ci_build_status` (`runner/cli.py`, lines 173–193) looks for a
    check or status named `build`. Procyon's CI job is named `build` to match; the name should
