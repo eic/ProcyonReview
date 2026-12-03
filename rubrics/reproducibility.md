@@ -10,9 +10,12 @@ answer would differ on another machine, on the full datasets, or next month. Thi
 
 - **Inputs that are not pins.** A container reference other than the plan's digest; a dataset
   read from an identifier the plan does not list, or selected by a glob that would match
-  different files later; a dataset manifest that omits files, checksums or sizes; a download from
-  a URL that names a branch, `latest`, or an unversioned record; a package installed while the
-  workflow runs.
+  different files later; a dataset manifest that omits files, checksums or sizes (the manifest
+  of a Rucio dataset pins the whole listing by a digest and lists the CI sample only; that is
+  the format, not an omission); a file read from storage without first being verified against
+  its manifest entry, or a full sample taken from a catalogue listing that was not compared with
+  the manifest's digest; a download from a URL that names a branch, `latest`, or an unversioned
+  record; a package installed while the workflow runs.
 - **Hidden inputs.** An absolute path, a home directory, a file outside the repository, an
   environment variable the workflow does not set, the hostname, the current date or time, or the
   contents of a directory left over from an earlier run.
