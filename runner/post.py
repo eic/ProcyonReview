@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Trusted-phase poster for the Epsilon Eridani review runner.
+"""Trusted-phase poster for the Procyon review runner.
 
-Runs AFTER the tokenless reviewer phase, with a scoped GitHub App token in `$GH_TOKEN`. It reads
+Runs AFTER the tokenless reviewer phase, with a GitHub token in `$GH_TOKEN`: the operator's own
+when the CLI posts, or a GitHub App's installation token under a workflow. It reads
 the post plan the runner wrote and:
 
   * publishes every required blocking **review thread** first, adopting an identical root left by
@@ -23,9 +24,9 @@ import argparse, datetime, hashlib, json, os, pathlib, re, subprocess, sys
 
 import archive
 
-REPLY_MARKER_RE = re.compile(r"<!--epsiloneridani-reply:([a-z][a-z-]*):through:(\d+)-->")
-RUBRIC_MARKER_RE = re.compile(r"<!--epsiloneridani-rubric:([a-z][a-z-]*)-->")
-META_RE = re.compile(r"<!--epsiloneridani-meta:v1 (.*?)-->", re.S)
+REPLY_MARKER_RE = re.compile(r"<!--procyon-reply:([a-z][a-z-]*):through:(\d+)-->")
+RUBRIC_MARKER_RE = re.compile(r"<!--procyon-rubric:([a-z][a-z-]*)-->")
+META_RE = re.compile(r"<!--procyon-meta:v1 (.*?)-->", re.S)
 
 
 def atomic_write_json(path, value):
@@ -205,8 +206,15 @@ def gh_api(method, endpoint, fields=None, body_file=None, failures=None, action=
         return {}
 
 
-SCOREBOARD_MARKER = "<!--epsiloneridani-scoreboard-->"
-REVIEW_BOT = "epsiloneridani-review-bot[bot]"
+SCOREBOARD_MARKER = "<!--procyon-scoreboard-->"
+# The login an installation token posts as. An installation token cannot read /user, so the poster
+# has to be told its own name. No such GitHub App exists for Procyon yet: this is the name one
+# would take by default, and $PROCYON_REVIEW_BOT (or --bot-login) names another.
+DEFAULT_REVIEW_BOT = "procyon-review-bot[bot]"
+
+
+def review_bot():
+    return (os.environ.get("PROCYON_REVIEW_BOT") or "").strip() or DEFAULT_REVIEW_BOT
 
 
 def current_login():
@@ -215,7 +223,7 @@ def current_login():
     write-scoped token never overwrites or removes a comment belonging to someone else."""
     r = subprocess.run(["gh", "api", "user", "--jq", ".login"], text=True, capture_output=True)
     login = (r.stdout or "").strip()
-    return login if (r.returncode == 0 and login) else REVIEW_BOT
+    return login if (r.returncode == 0 and login) else review_bot()
 
 
 def find_scoreboard_comments(repo, pr):
@@ -334,7 +342,7 @@ def archive_outcome(archive_dir, repo, pr, plan, sb_id, scoreboard_ok, posted_th
     if not archive_dir:
         return
     sb_body = pathlib.Path(plan["scoreboard_body"]).read_text()
-    rec = {"schema": "epsiloneridani.post/v1", "repo": repo, "pr": int(pr),
+    rec = {"schema": "procyon.post/v1", "repo": repo, "pr": int(pr),
            "round": plan.get("round"), "head_sha": plan.get("head_sha") or None,
            "posted_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
            "scoreboard_comment_id": sb_id if scoreboard_ok else None,
@@ -450,7 +458,12 @@ def main():
     ap.add_argument("--archive-dir", default="",
                     help="outbox directory: record which comment ids actually landed "
                          "(records/posts/) for the durable archive")
+    ap.add_argument("--bot-login", default="",
+                    help="the login to assume when the token cannot read /user (a GitHub App "
+                         f"installation token). Default: $PROCYON_REVIEW_BOT or {DEFAULT_REVIEW_BOT}")
     a = ap.parse_args()
+    if a.bot_login:
+        os.environ["PROCYON_REVIEW_BOT"] = a.bot_login
     if not os.environ.get("GH_TOKEN"):
         print("post.py: GH_TOKEN not set", file=sys.stderr)
         sys.exit(1)

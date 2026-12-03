@@ -1,4 +1,4 @@
-"""epsiloneridani-review verdict — split from review.py (behaviour-preserving).
+"""procyon-review verdict — split from review.py (behaviour-preserving).
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 

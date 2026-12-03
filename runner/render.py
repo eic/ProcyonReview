@@ -1,31 +1,23 @@
-"""epsiloneridani-review render — split from review.py (behaviour-preserving).
+"""procyon-review render — the scoreboard, the review threads and their machine-readable markers.
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 
 import datetime, hashlib, json, pathlib, re
 
-import reviewers
 from pricing import fmt_tok
 from verdict import newest_reply_id, state_of
 
 
 def rubrics_fingerprint(rubrics_dir):
-    """Short hash of all rubric text — including the references/ documents, which are part of a
-    rubric's prompt (reviewers.RUBRIC_REFERENCES) — recorded as `rubrics_version` provenance on
-    every run and round record, in run ids and dedupe keys, and in the rendered meta blocks, so
-    a rubric or reference edit is distinguishable in the archive. It does NOT feed approval
-    staleness: verdict.state_of binds approvals to the PR head SHA only (issue #95 tracks
-    binding carried-forward approvals to this fingerprint)."""
+    """Short hash of all rubric text (every `*.md` of the rubrics directory: the shared protocol,
+    the angle files and the README whose table orders them), recorded as `rubrics_version`
+    provenance on every run and round record, in run ids and dedupe keys, and in the rendered meta
+    blocks, so a rubric edit is distinguishable in the archive. An approval is carried to a new
+    head only under the same fingerprint (casefile.carry_forward); staleness itself is bound to
+    the PR head SHA (verdict.state_of)."""
     d = pathlib.Path(rubrics_dir)
-    for rubric, paths in reviewers.RUBRIC_REFERENCES.items():
-        if not (d / f"{rubric}.md").is_file():
-            continue  # rubric not in this dir, so nothing would be spliced from it
-        for rel in paths:
-            # Fail fast on a bad entry; also guarantees every spliced reference lies under
-            # references/ and is therefore covered by the glob below.
-            reviewers.resolve_reference(d, rel)
     h = hashlib.sha256()
-    for p in sorted(d.glob("*.md")) + sorted(d.glob("references/*.md")):
+    for p in sorted(d.glob("*.md")):
         h.update(p.relative_to(d).as_posix().encode())
         h.update(p.read_bytes())
     return h.hexdigest()[:16]
@@ -34,7 +26,7 @@ def rubrics_fingerprint(rubrics_dir):
 
 def sanitize(text, limit=2000):
     """Model-derived text rendered into a comment body is untrusted: strip HTML comments so a
-    prompt-injected reviewer cannot forge a `epsiloneridani-meta`/`epsiloneridani-rubric` marker, drop control
+    prompt-injected reviewer cannot forge a `procyon-meta`/`procyon-rubric` marker, drop control
     characters, and cap the length. Applied at render time only — stored records keep the raw
     text."""
     if not text:
@@ -51,13 +43,13 @@ def meta_block(kind, **payload):
     namespace); a scraper trusts the block only on the final line of a bot-authored comment."""
     obj = {"kind": kind}
     obj.update((k, v) for k, v in payload.items() if v not in (None, "", []))
-    return "<!--epsiloneridani-meta:v1 " + json.dumps(obj, separators=(",", ":"), sort_keys=True) + "-->"
+    return "<!--procyon-meta:v1 " + json.dumps(obj, separators=(",", ":"), sort_keys=True) + "-->"
 
 
 
 def rubric_url(prov, rubric=None):
     """Link to the rubrics pinned at the exact commit reviewed from, falling back to main."""
-    repo = (prov or {}).get("rubrics_repo", "eic/EpsilonEridaniReview")
+    repo = (prov or {}).get("rubrics_repo", "eic/ProcyonReview")
     sha = (prov or {}).get("rubrics_sha")
     if rubric:
         return f"https://github.com/{repo}/blob/{sha or 'main'}/rubrics/{rubric}.md"
@@ -97,7 +89,7 @@ def render_thread(cf, prov=None):
     rubric (Stage 2); the meta block at the end carries machine-readable provenance."""
     emoji = {"block": "⛔", "request_changes": "🟡", "error": "⚠️"}
     v = cf.get("verdict", "error")
-    lines = [f"<!--epsiloneridani-rubric:{cf['rubric']}-->",
+    lines = [f"<!--procyon-rubric:{cf['rubric']}-->",
              f"### {emoji.get(v, '•')} {cf['rubric']} — {v}  "
              f"`{cf.get('provider')}/{cf.get('model')}`", "", sanitize(cf.get("summary", "")), ""]
     for f in (cf.get("findings") or []):
@@ -126,7 +118,7 @@ def render_thread(cf, prov=None):
 
 def render_contest_reply(cf, head_sha, prov=None, answered_id=None):
     """A direct in-thread reply answering the author's contest: whether their reply cleared the
-    finding, else the one-line reason it stands. The hidden `epsiloneridani-reply:RUBRIC:through:<id>`
+    finding, else the one-line reason it stands. The hidden `procyon-reply:RUBRIC:through:<id>`
     marker carries the newest reply id answered THROUGH, so the post step never answers the same
     contest twice (and a later reply, with a higher id, is answered as a fresh contest)."""
     rubric = cf.get("rubric", "")
@@ -137,7 +129,7 @@ def render_contest_reply(cf, head_sha, prov=None, answered_id=None):
     else:
         why = sanitize((cf.get("summary") or "").replace("\n", " ")) or "the prior finding still holds"
         verdict = f"the finding stands — {why}"
-    return (f"<!--epsiloneridani-reply:{rubric}:through:{aid}-->\n"
+    return (f"<!--procyon-reply:{rubric}:through:{aid}-->\n"
             f"**Re: your reply on `{rubric}` —** re-reviewed on `{head_sha[:7]}`; {verdict}\n\n"
             f"<sub>`{judge}` · addresses your replies through comment {aid}.</sub>")
 
@@ -158,7 +150,7 @@ def render_scoreboard(candidates, state_map, head_sha, overall, budget_note, cos
     word = {"green": "approved", "stale": "stale (re-run pending)",
             "blocking_request": "changes requested", "blocking_block": "blocked",
             "error": "error", "absent": "not yet run"}
-    lines = ["<!--epsiloneridani-scoreboard-->", f"## AI review — {overall}", "",
+    lines = ["<!--procyon-scoreboard-->", f"## AI review — {overall}", "",
              "Each rubric is judged independently by multiple review agents; the PR merges only once "
              "**every** rubric is green — any rubric that is not green (changes requested, blocked, "
              f"errored, stale, or not yet run) blocks the merge. See the [rubrics]({rubric_url(prov)}).", "",

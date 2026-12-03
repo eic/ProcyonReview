@@ -3,14 +3,15 @@ requires = ["hatchling>=1.27", "hatch-vcs", "hatch-fancy-pypi-readme"]
 build-backend = "hatchling.build"
 
 [project]
-name = "epsiloneridani-review"
+name = "procyon-review"
 dynamic = ["version", "readme"]
-description = "Run the Epsilon Eridani AI code review on a PR using your own Claude/Codex/Kiro subscription."
-requires-python = ">=3.10"
+description = "Run the Procyon AI review on a pull request using your own Claude/Codex/Kiro subscription."
+# tomllib (plans.lock, procyon.toml) is in the standard library from 3.11.
+requires-python = ">=3.11"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 authors = [{ name = "Wouter Deconinck" }]
-keywords = ["lean", "lean4", "mathlib", "code-review", "ai-review", "claude", "codex", "github"]
+keywords = ["physics-analysis", "eic", "reproducibility", "code-review", "ai-review", "claude", "codex", "github"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
@@ -19,23 +20,22 @@ classifiers = [
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
-    "Topic :: Scientific/Engineering :: Mathematics",
+    "Topic :: Scientific/Engineering :: Physics",
     "Topic :: Software Development :: Quality Assurance",
 ]
 # No Python dependencies: the engine shells out to the `git`, `gh`, `claude`, `codex`, and `kiro-cli` CLIs.
 dependencies = []
 
 [project.urls]
-Homepage = "https://github.com/eic/EpsilonEridaniReview"
-Documentation = "https://github.com/eic/EpsilonEridaniReview/blob/main/REVIEWING.md"
-Source = "https://github.com/eic/EpsilonEridaniReview"
-Issues = "https://github.com/eic/EpsilonEridaniReview/issues"
-Changelog = "https://github.com/eic/EpsilonEridaniReview/releases"
+Homepage = "https://github.com/eic/ProcyonReview"
+Documentation = "https://github.com/eic/ProcyonReview/blob/main/REVIEWING.md"
+Source = "https://github.com/eic/ProcyonReview"
+Issues = "https://github.com/eic/ProcyonReview/issues"
+Changelog = "https://github.com/eic/ProcyonReview/releases"
 
 # The PyPI description is REVIEWING.md, with its relative links (SECURITY.md) made absolute, since
 # PyPI renders the text on its own and a relative link there leads nowhere.
@@ -47,11 +47,11 @@ path = "REVIEWING.md"
 
 [[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
 pattern = '\]\((?!https?://|#|mailto:)([^)]+)\)'
-replacement = '](https://github.com/eic/EpsilonEridaniReview/blob/main/\1)'
+replacement = '](https://github.com/eic/ProcyonReview/blob/main/\1)'
 
 [project.scripts]
-epsiloneridani-review = "runner.cli:main"
-epsiloneridani-review-costs = "runner.costs:main"
+procyon-review = "runner.cli:main"
+procyon-review-costs = "runner.costs:main"
 
 [tool.hatch.version]
 source = "vcs"

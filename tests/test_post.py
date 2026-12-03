@@ -184,7 +184,7 @@ def _fake_run(stdout, code=0):
 
 def test_find_parses_all_authors_and_orders(monkeypatch=None):
     lines = "\n".join([
-        '{"id":200,"login":"epsiloneridani-review-bot[bot]","updated_at":"2026-06-18T02:00:00Z"}',
+        '{"id":200,"login":"procyon-review-bot[bot]","updated_at":"2026-06-18T02:00:00Z"}',
         '{"id":150,"login":"alice","updated_at":"2026-06-18T01:00:00Z"}',
         '{"id":120,"login":"mallory","updated_at":"2026-06-18T03:00:00Z"}',
     ])
@@ -217,9 +217,9 @@ def test_find_returns_none_on_malformed_response():
 
 
 def test_find_review_roots_extracts_identity_head_and_run():
-    body = ('<!--epsiloneridani-rubric:api-design-->\ntext\n'
-            '<!--epsiloneridani-meta:v1 {"head_sha":"abc","runs":[{"id":"r-1"}]}-->')
-    comment = {"id": 7, "node_id": "N7", "path": "x.lean", "body": body,
+    body = ('<!--procyon-rubric:api-design-->\ntext\n'
+            '<!--procyon-meta:v1 {"head_sha":"abc","runs":[{"id":"r-1"}]}-->')
+    comment = {"id": 7, "node_id": "N7", "path": "x.py", "body": body,
                "commit_id": "old", "in_reply_to_id": None,
                "user": {"login": "bot"}, "created_at": "2026-08-04T00:00:00Z"}
     orig = post.subprocess.run
@@ -228,7 +228,7 @@ def test_find_review_roots_extracts_identity_head_and_run():
         roots = post.find_review_roots("o/r", 1)
     finally:
         post.subprocess.run = orig
-    assert roots == [{"id": 7, "node_id": "N7", "path": "x.lean", "login": "bot",
+    assert roots == [{"id": 7, "node_id": "N7", "path": "x.py", "login": "bot",
                       "rubric": "api-design", "head_sha": "abc", "run_ids": ["r-1"],
                       "created_at": "2026-08-04T00:00:00Z"}], roots
 
@@ -236,12 +236,12 @@ def test_find_review_roots_extracts_identity_head_and_run():
 # --- transactional publication -----------------------------------------------------------------
 
 def _post_fixture(*, thread_id=None, pending="r-new"):
-    root = pathlib.Path(tempfile.mkdtemp(prefix="epsiloneridani-post-"))
+    root = pathlib.Path(tempfile.mkdtemp(prefix="procyon-post-"))
     body = root / "thread.md"; body.write_text("thread")
     scoreboard = root / "scoreboard.md"; scoreboard.write_text("scoreboard")
     cf = {"rubric": "api-design", "run_id": "r-new",
           "pending_thread_run_id": pending,
-          "thread": ({"comment_id": thread_id, "path": "code/x.lean"}
+          "thread": ({"comment_id": thread_id, "path": "code/x.py"}
                      if thread_id else None)}
     ledger_path = root / "ledger.json"
     ledger_path.write_text(json.dumps({"days": {}, "prs": {"1": {
@@ -252,7 +252,7 @@ def _post_fixture(*, thread_id=None, pending="r-new"):
             "scoreboard_body": str(scoreboard), "threads": [{
                 "rubric": "api-design", "action": "upsert", "required": True,
                 "run_id": "r-new", "body": str(body), "comment_id": thread_id,
-                "path": "code/x.lean"}]}
+                "path": "code/x.py"}]}
     return ledger_path, plan
 
 
@@ -329,7 +329,7 @@ def test_scoreboard_failure_saves_root_but_keeps_transaction_pending():
 
 def test_crash_retry_adopts_exact_remote_root_without_duplicate():
     fake = TransactionGH()
-    roots = [{"id": 701, "node_id": "N701", "path": "code/x.lean", "login": "bot",
+    roots = [{"id": 701, "node_id": "N701", "path": "code/x.py", "login": "bot",
               "rubric": "api-design", "head_sha": "h" * 40, "run_ids": ["r-new"],
               "created_at": "2026-08-04T00:00:00Z"}]
     status, ledger = _execute(fake, roots)
@@ -340,7 +340,7 @@ def test_crash_retry_adopts_exact_remote_root_without_duplicate():
 
 def test_foreign_known_root_is_not_edited():
     fake = TransactionGH()
-    roots = [{"id": 41, "node_id": "N41", "path": "code/x.lean", "login": "other-bot",
+    roots = [{"id": 41, "node_id": "N41", "path": "code/x.py", "login": "other-bot",
               "rubric": "api-design", "head_sha": "g" * 40, "run_ids": ["r-old"],
               "created_at": "2026-08-03T00:00:00Z"}]
     status, ledger = _execute(fake, roots, thread_id=41)
@@ -379,7 +379,7 @@ def test_optional_close_failure_does_not_roll_back_publication():
     ledger = json.loads(ledger_path.read_text())
     ledger["prs"]["1"]["state"]["reuse"] = {"thread": {"comment_id": 80}}
     ledger_path.write_text(json.dumps(ledger))
-    roots = [{"id": 80, "node_id": "N80", "path": "x.lean", "login": "bot",
+    roots = [{"id": 80, "node_id": "N80", "path": "x.py", "login": "bot",
               "rubric": "reuse", "head_sha": "g" * 40, "run_ids": ["r-old"],
               "created_at": "2026-08-03T00:00:00Z"}]
 

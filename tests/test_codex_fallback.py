@@ -164,7 +164,8 @@ def _drive_run_rubric(seq, explicit=False):
     a = argparse.Namespace(mode="commit", reply_rubric=None, rubrics_dir="/tmp", tool_cwd="/tmp",
                            code_path="code", repo="r", pr=1, archive_dir=None, dry_run=True, arm="production",
                            auth="subscription", submitted_by=None, base_sha=None, merge_base_sha=None,
-                           rubrics_repo="rr", rubrics_sha=None, rubrics_sha_approx=None)
+                           rubrics_repo="rr", rubrics_sha=None, rubrics_sha_approx=None,
+                           plans_sha=None)
     ledger = types.SimpleNamespace(set_spent=lambda *a, **k: None, persist=lambda: None)
     ctx = review.RunContext(a=a, state_map={}, reply_text="", base_context="", head="h" * 40,
                             providers=["codex"], runners=runners, keys={}, subscription=True,

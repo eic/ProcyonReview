@@ -32,7 +32,7 @@ def test_in_queue_skips():
 
 
 def test_green_not_queued_reenqueues():
-    # The #311 case: green, evicted once transiently, not yet at the escalation threshold -> re-enqueue.
+    # The case upstream calls #311: green, evicted once transiently, not yet at the escalation threshold -> re-enqueue.
     action, _ = sweep.decide_action(merge_ok=True, in_queue=False, evictions_at_head=1, behind=4,
                                     escalate=2)
     assert action == "enqueue", action
@@ -47,7 +47,7 @@ def test_first_pass_reenqueues_even_when_behind():
 
 
 def test_repeated_eviction_behind_updates_branch():
-    # The #391 case: the queue keeps evicting this head and the PR is behind main -> stop re-enqueuing,
+    # The case upstream calls #391: the queue keeps evicting this head and the PR is behind main -> stop re-enqueuing,
     # update the branch onto main (re-test + re-review against current main).
     action, _ = sweep.decide_action(merge_ok=True, in_queue=False, evictions_at_head=2, behind=7,
                                     escalate=2)
@@ -132,6 +132,9 @@ def test_pull_is_queued_reads_membership_and_fails_closed():
 
 
 MB = "f" * 40   # the merge base every scoreboard below was reviewed against, unless noted
+POLICY = mfs_merge.MergePolicy()
+# The checks of a head whose `build` passed and which ran no reproduce job.
+CHECKS = [{"name": "build", "state": "success"}]
 
 
 def _scoreboard(head, states, updated="2026-06-26T00:00:00Z", mode="commit", merge_base=MB):
@@ -140,38 +143,41 @@ def _scoreboard(head, states, updated="2026-06-26T00:00:00Z", mode="commit", mer
         payload["merge_base_sha"] = merge_base
     if mode is not None:
         payload["mode"] = mode
-    meta = "<!--epsiloneridani-meta:v1 " + json.dumps(payload) + "-->"
-    return [{"body": "<!--epsiloneridani-scoreboard-->\n" + meta, "updated_at": updated}]
+    meta = "<!--procyon-meta:v1 " + json.dumps(payload) + "-->"
+    return [{"body": "<!--procyon-scoreboard-->\n" + meta, "updated_at": updated}]
 
 
 def _marker(head, expires_at):
     meta = json.dumps({"head": head, "expires_at": expires_at, "providers": ["codex"]})
-    return {"body": "<!--epsiloneridani-review-in-progress " + meta + "-->"}
+    return {"body": "<!--procyon-review-in-progress " + meta + "-->"}
 
 
 def test_gate_is_shared_with_merge_only():
     head = "deadbee"
     required = {"correctness", "reuse"}
     green = {"correctness": "green", "reuse": "green"}
-    diff = {"EpsilonEridani/Foo.lean"}
-    # green + EpsilonEridani-only + build/scope green -> mergeable
+    diff = {"procyon/foo.py"}
+    # green + only AI-owned paths + build green -> mergeable
     assert mfs.decide_from_comments(
-        _scoreboard(head, green), head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)["merge"]
-    # The trusted base-side scope status is a hard gate for every automatic merge. This also
-    # prevents unusual quoted diff paths from bypassing path parsing.
-    assert not mfs.decide_from_comments(
-        _scoreboard(head, green), head, required, diff, "SUCCESS", "", scope="", merge_base_sha=MB)["merge"]
+        _scoreboard(head, green), head, required, diff, CHECKS, POLICY, merge_base_sha=MB)["merge"]
+    # The required check is a hard gate for every automatic merge: missing, unfinished, failed, or
+    # unknown (no result for this head) all refuse.
+    for checks in ([], [{"name": "build", "state": "pending"}],
+                   [{"name": "build", "state": "failure"}], None):
+        d = mfs.decide_from_comments(
+            _scoreboard(head, green), head, required, diff, checks, POLICY, merge_base_sha=MB)
+        assert d["review_safe"] and not d["merge"], checks
     # a stale scoreboard (different head) is refused — the sweep must never enqueue an unreviewed commit
     assert not mfs.decide_from_comments(_scoreboard(head, green), "other99", required, diff,
-                                        "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)["merge"]
-    # a path outside EpsilonEridani/ is refused
+                                        CHECKS, POLICY, merge_base_sha=MB)["merge"]
+    # a path outside the AI-owned prefixes is refused
     diff2 = {".github/workflows/x.yml"}
     assert not mfs.decide_from_comments(
-        _scoreboard(head, green), head, required, diff2, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)["merge"]
+        _scoreboard(head, green), head, required, diff2, CHECKS, POLICY, merge_base_sha=MB)["merge"]
     # an init (in-progress) board is refused even when it renders every rubric green: no verdict
     # for this head has completed, and a carried-forward approval must not enqueue before the run
     init_green = mfs.decide_from_comments(
-        _scoreboard(head, green, mode="init"), head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        _scoreboard(head, green, mode="init"), head, required, diff, CHECKS, POLICY, merge_base_sha=MB)
     assert not init_green["merge"] and not init_green["review_safe"]
 
 
@@ -180,12 +186,12 @@ def test_newest_completed_current_head_scoreboard_wins():
     required = {"correctness", "reuse"}
     green = {"correctness": "green", "reuse": "green"}
     blocking = {"correctness": "green", "reuse": "blocking_request"}
-    diff = {"EpsilonEridani/Foo.lean"}
+    diff = {"procyon/foo.py"}
 
     comments = (_scoreboard(head, blocking, "2026-06-26T00:00:00Z")
                 + _scoreboard(head, green, "2026-06-26T01:00:00Z"))
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB)
     assert decision["review_safe"] and decision["merge"]
 
     # Conversely, a later completed blocker supersedes an earlier approval. Shuffle the API input to
@@ -193,13 +199,13 @@ def test_newest_completed_current_head_scoreboard_wins():
     comments = (_scoreboard(head, blocking, "2026-06-26T02:00:00Z")
                 + _scoreboard(head, green, "2026-06-26T01:00:00Z"))
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB)
     assert not decision["review_safe"] and not decision["merge"]
 
     # A blocking scoreboard for an old head says nothing about the current commit.
     comments = _scoreboard("oldbeef", blocking) + _scoreboard(head, green)
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB)
     assert decision["review_safe"] and decision["merge"]
 
 
@@ -209,24 +215,24 @@ def test_in_progress_scoreboard_does_not_supersede_a_completed_verdict():
     green = {"correctness": "green", "reuse": "green"}
     pending = {"correctness": "absent", "reuse": "absent"}
     blocking = {"correctness": "green", "reuse": "blocking_request"}
-    diff = {"EpsilonEridani/Foo.lean"}
+    diff = {"procyon/foo.py"}
     comments = (_scoreboard(head, green, "2026-06-26T00:00:00Z")
                 + _scoreboard(head, pending, "2026-06-26T01:00:00Z", mode="init"))
 
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB)
     assert decision["review_safe"] and decision["merge"]
 
     # Once that review publishes a completed blocking verdict, it becomes authoritative.
     comments += _scoreboard(head, blocking, "2026-06-26T02:00:00Z")
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB)
     assert not decision["review_safe"] and not decision["merge"]
 
     # With no completed scoreboard to preserve, an init-only review still fails closed.
     decision = mfs.decide_from_comments(
         _scoreboard(head, pending, mode="init"), head, required, diff,
-        "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        CHECKS, POLICY, merge_base_sha=MB)
     assert not decision["review_safe"] and not decision["merge"]
 
 
@@ -234,21 +240,21 @@ def test_live_review_marker_holds_enqueue_without_revoking_green_review():
     head = "deadbee"
     required = {"correctness", "reuse"}
     green = {"correctness": "green", "reuse": "green"}
-    diff = {"EpsilonEridani/Foo.lean"}
+    diff = {"procyon/foo.py"}
     comments = _scoreboard(head, green) + [_marker(head, 2000)]
 
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB, now=1000)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB, now=1000)
     assert decision["review_safe"] and not decision["merge"]
 
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB, now=2000)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB, now=2000)
     assert decision["review_safe"] and decision["merge"]
 
     # Malformed marker payloads fail harmlessly rather than crashing the gate.
-    comments.append({"body": "<!--epsiloneridani-review-in-progress []-->"})
+    comments.append({"body": "<!--procyon-review-in-progress []-->"})
     decision = mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB, now=2000)
+        comments, head, required, diff, CHECKS, POLICY, merge_base_sha=MB, now=2000)
     assert decision["review_safe"] and decision["merge"]
 
 
@@ -258,7 +264,7 @@ def test_review_safe_is_separate_from_automatic_path_policy():
     green = {"correctness": "green", "reuse": "green"}
     human_owned = {".github/workflows/x.yml"}
     decision = mfs.decide_from_comments(
-        _scoreboard(head, green), head, required, human_owned, "SUCCESS", "", scope="SUCCESS", merge_base_sha=MB)
+        _scoreboard(head, green), head, required, human_owned, CHECKS, POLICY, merge_base_sha=MB)
     assert decision["review_safe"] and not decision["merge"]
 
 
@@ -267,26 +273,22 @@ def test_verdict_is_bound_to_the_merge_base_it_reviewed():
     head = "deadbee"
     required = {"correctness", "reuse"}
     green = {"correctness": "green", "reuse": "green"}
-    paths = {"EpsilonEridani/Foo.lean"}
-    ok = mfs.decide_from_comments(_scoreboard(head, green), head, required, paths, "SUCCESS", "",
-                                  scope="SUCCESS", merge_base_sha=MB)
+    paths = {"procyon/foo.py"}
+    ok = mfs.decide_from_comments(_scoreboard(head, green), head, required, paths, CHECKS, POLICY, merge_base_sha=MB)
     assert ok["review_safe"] and ok["merge"]
     # Same head, different diff: the PR was retargeted or its base history rewritten. The green
     # verdict is for another diff, so it is unsafe (dequeue), not merely unmergeable.
-    moved = mfs.decide_from_comments(_scoreboard(head, green), head, required, paths, "SUCCESS",
-                                     "", scope="SUCCESS", merge_base_sha="e" * 40)
+    moved = mfs.decide_from_comments(_scoreboard(head, green), head, required, paths, CHECKS, POLICY, merge_base_sha="e" * 40)
     assert not moved["review_safe"] and not moved["merge"], moved
     # A scoreboard that recorded no merge base, or an unknown merge base now, fails closed.
     for board, mb in ((_scoreboard(head, green, merge_base=None), MB),
                       (_scoreboard(head, green, merge_base=""), MB),
                       (_scoreboard(head, green), ""),
                       (_scoreboard(head, green), None)):
-        d = mfs.decide_from_comments(board, head, required, paths, "SUCCESS", "",
-                                     scope="SUCCESS", merge_base_sha=mb)
+        d = mfs.decide_from_comments(board, head, required, paths, CHECKS, POLICY, merge_base_sha=mb)
         assert not d["review_safe"] and not d["merge"], (board, mb)
     # Absent the keyword (an old caller), nothing merges.
-    d = mfs.decide_from_comments(_scoreboard(head, green), head, required, paths, "SUCCESS", "",
-                                 scope="SUCCESS")
+    d = mfs.decide_from_comments(_scoreboard(head, green), head, required, paths, CHECKS, POLICY)
     assert not d["merge"]
 
 
@@ -296,10 +298,10 @@ def test_merge_reads_machine_paths_including_names_git_quotes():
     green = {"correctness": "green", "reuse": "green"}
     # A patch header git quotes (non-ASCII or control bytes) is invisible to the diff-text parser,
     # so the merge gate reads the NUL-separated list pr_diff writes instead.
-    odd = [".github/w\u00f6rkflows/x.yml", "scripts/new\nline.py", "EpsilonEridani/Foo.lean"]
+    odd = [".github/w\u00f6rkflows/x.yml", "scripts/new\nline.py", "procyon/foo.py"]
     quoted = ('diff --git "a/.github/w\\303\\266rkflows/x.yml" "b/.github/w\\303\\266rkflows/x.yml"\n'
-              "diff --git a/EpsilonEridani/Foo.lean b/EpsilonEridani/Foo.lean\n")
-    assert mfs_merge.changed_paths(quoted) == {"EpsilonEridani/Foo.lean"}   # why the parser is not used
+              "diff --git a/procyon/foo.py b/procyon/foo.py\n")
+    assert mfs_merge.changed_paths(quoted) == {"procyon/foo.py"}   # why the parser is not used
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "paths.z"
         pr_diff.write_paths(f, odd)
@@ -307,7 +309,7 @@ def test_merge_reads_machine_paths_including_names_git_quotes():
     assert paths == set(odd)
     for bad in odd[:2]:
         d = mfs.decide_from_comments(_scoreboard(head, green), head, required,
-                                     {bad, "EpsilonEridani/Foo.lean"}, "SUCCESS", "", scope="SUCCESS",
+                                     {bad, "procyon/foo.py"}, CHECKS, POLICY,
                                      merge_base_sha=MB)
         assert d["review_safe"] and not d["merge"], (bad, d)
 
@@ -318,199 +320,116 @@ def test_review_merge_decision_reads_machine_paths_and_fails_closed_without():
     states = {"correctness": "green"}
     with tempfile.TemporaryDirectory() as d:
         f = pathlib.Path(d) / "paths.z"
-        args = dict(merge_path_prefix="EpsilonEridani/", merge_allow_file=[], bump_guard="",
-                    ci_build="SUCCESS", scope="SUCCESS")
-        a = types.SimpleNamespace(paths_file="", **args)
-        ok, reason = review.merge_decision(a, states, ["correctness"], True, "h" * 40)
+        checks = pathlib.Path(d) / "checks.json"
+        checks.write_text(json.dumps({"headRefOid": "h" * 40, "statusCheckRollup": [
+            {"__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS"}]}))
+        a = types.SimpleNamespace(paths_file="", ci_checks_file=str(checks))
+        decide = lambda: review.merge_decision(a, states, ["correctness"], True, "h" * 40, POLICY)  # noqa: E731
+        ok, reason = decide()
         assert not ok and "--paths-file" in reason
         a.paths_file = str(f)
-        pr_diff.write_paths(f, ["EpsilonEridani/Foo.lean"])
-        assert review.merge_decision(a, states, ["correctness"], True, "h" * 40)[0]
-        pr_diff.write_paths(f, ["EpsilonEridani/Foo.lean", ".github/w\u00f6rkflows/x.yml"])
-        assert not review.merge_decision(a, states, ["correctness"], True, "h" * 40)[0]
+        pr_diff.write_paths(f, ["procyon/foo.py"])
+        assert decide()[0]
+        pr_diff.write_paths(f, ["procyon/foo.py", ".github/w\u00f6rkflows/x.yml"])
+        assert not decide()[0]
+        # Without the head's CI results, or with those of another head, nothing merges.
+        pr_diff.write_paths(f, ["procyon/foo.py"])
+        a.ci_checks_file = ""
+        ok, reason = decide()
+        assert not ok and "not known" in reason
+        a.ci_checks_file = str(checks)
+        assert not review.merge_decision(a, states, ["correctness"], True, "e" * 40, POLICY)[0]
         # Thread anchors come from the same list, so a finding on a file whose name git quotes in
         # the patch header still anchors to it.
-        odd = "EpsilonEridani/\u00c9tale.lean"
-        pr_diff.write_paths(f, ["EpsilonEridani/Foo.lean", odd])
-        quoted = ('diff --git "a/EpsilonEridani/\\303\\211tale.lean" "b/EpsilonEridani/\\303\\211tale.lean"\n'
-                  "diff --git a/EpsilonEridani/Foo.lean b/EpsilonEridani/Foo.lean\n")
+        odd = "procyon/\u00c9tale.py"
+        pr_diff.write_paths(f, ["procyon/foo.py", odd])
+        quoted = ('diff --git "a/procyon/\\303\\211tale.py" "b/procyon/\\303\\211tale.py"\n'
+                  "diff --git a/procyon/foo.py b/procyon/foo.py\n")
         paths = review.changed_file_paths(a, quoted)
-        assert paths == {"EpsilonEridani/Foo.lean", odd}
-        assert review.pick_anchor({"findings": [{"file": odd}]}, "EpsilonEridani/Foo.lean", paths) == odd
+        assert paths == {"procyon/foo.py", odd}
+        assert review.pick_anchor({"findings": [{"file": odd}]}, "procyon/foo.py", paths) == odd
         a.paths_file = ""
-        assert review.changed_file_paths(a, quoted) == {"EpsilonEridani/Foo.lean"}   # the old parser
+        assert review.changed_file_paths(a, quoted) == {"procyon/foo.py"}   # the old parser
 
-def test_workflows_pass_status_contexts():
-    root = pathlib.Path(__file__).resolve().parent.parent
-    merge_only = (root / ".github/workflows/merge-only.yml").read_text()
-    review = (root / ".github/workflows/review.yml").read_text()
-    sweep_source = (root / "runner/sweep.py").read_text()
-
-    for workflow in (merge_only, review):
-        assert '--scope "$SCOPE"' in workflow
-    for context in ("build", "bump-guard", "scope"):
-        query = f'.__typename=="StatusContext" and .context=="{context}"'
-        assert query in merge_only
-        assert query in review
-    assert 'ref: ${{ inputs.review_ref }}' in merge_only
-    assert 'dequeuePullRequest' in merge_only
-    assert 'isInMergeQueue' in merge_only
-    assert 'jq -r .review_safe merge.json' in merge_only
-    assert 'already in the queue' in merge_only
-    merge_sweep = (root / ".github/workflows/merge-sweep.yml").read_text()
-    assert 'ref: ${{ inputs.review_ref }}' in merge_sweep
-    assert '"headRefOid,baseRefName,baseRefOid,id,labels,statusCheckRollup,"' in sweep_source
-    # merge-only re-checks the merge base as the last step before the enqueue mutation, and again
-    # straight after it (test_merge_only_merge_base_check runs the check itself).
-    mutation = merge_only.index("mutation($prId: ID!, $headOid: GitObjectID!)")
-    assert merge_only.index('check_merge_base "since the decision"') < mutation
-    assert merge_only.index('check_merge_base "while enqueuing"') > mutation
-    assert 'MERGE_PREFIX, scope=scope, merge_base_sha=merge_base' in sweep_source
-    # The merge paths read machine paths and bind to the merge base; nothing parses `gh pr diff`.
-    assert '--merge-base-sha "$MERGE_BASE" --paths-file paths.z' in merge_only
-    assert '--paths-out paths.z' in merge_only and '--paths-file paths.z' in review
-    shadow = (root / ".github/workflows/shadow-review.yml").read_text()
-    assert 'python3 .diff-helper/runner/pr_diff.py' in shadow
-    for workflow in (merge_only, review, shadow):
-        assert 'gh pr diff "$PR"' not in workflow
-
-
-
-def _merge_only_functions():
-    """merge-only.yml's dequeue / merge_base_now / check_merge_base, as a bash script."""
-    text = (pathlib.Path(__file__).resolve().parent.parent
-            / ".github/workflows/merge-only.yml").read_text()
-    start = text.index("          dequeue() {")
-    end = text.index("          # (end of the functions tests/test_sweep.py runs)")
-    return "\n".join(line[10:] for line in text[start:end].splitlines())
-
-
-def test_merge_only_merge_base_check():
-    """Run the workflow's own bash against a fake `gh`: a moved merge base dequeues and succeeds; a
-    failed or empty read dequeues AND fails the step; a match does nothing."""
-    import subprocess
-    fake_gh = """#!/usr/bin/env bash
-echo "$*" >> "$LOG"
-case "$*" in
-  "pr view"*) [ "$VIEW" = fail ] && exit 1; echo "$VIEW" ;;
-  "api /repos/"*compare*) [ "$MB_NOW" = fail ] && { echo "HTTP 502" >&2; exit 1; }
-                          echo "$MB_NOW" ;;
-  *isInMergeQueue*) echo true ;;
-  *dequeuePullRequest*) echo '{}' ;;
-  *) echo "unexpected: $*" >&2; exit 3 ;;
-esac
-"""
-    with tempfile.TemporaryDirectory() as d:
-        bindir = pathlib.Path(d) / "bin"
-        bindir.mkdir()
-        gh = bindir / "gh"
-        gh.write_text(fake_gh)
-        gh.chmod(0o755)
-        script = "set -euo pipefail\n" + _merge_only_functions() + '\ncheck_merge_base "now"\n'
-
-        def run(view, mb_now):
-            log = pathlib.Path(d) / "log"
-            log.write_text("")
-            env = {**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}", "LOG": str(log),
-                   "VIEW": view, "MB_NOW": mb_now, "PR": "7", "PRID": "PR_7",
-                   "HEAD_SHA": "h" * 40, "MERGE_BASE": MB}
-            r = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True)
-            return r.returncode, "dequeuePullRequest" in log.read_text()
-
-        assert run("c" * 40, MB) == (0, False)          # unchanged: nothing to do
-        assert run("c" * 40, "e" * 40) == (0, True)     # moved: dequeued
-        assert run("c" * 40, "") == (1, True)           # empty: dequeued, and the step fails
-        assert run("c" * 40, "fail") == (1, True)       # compare failed: same
-        assert run("fail", MB) == (1, True)             # base read failed: same
-        assert run("", MB) == (1, True)
-
-def test_status_states_reads_trusted_contexts_and_fails_closed():
-    rollup = [
-        {"__typename": "StatusContext", "context": "build", "state": "SUCCESS"},
-        {"__typename": "CheckRun", "name": "bump-guard", "conclusion": "SUCCESS"},
-        {"__typename": "StatusContext", "context": "scope", "state": "FAILURE"},
-    ]
-    assert sweep.status_states(rollup) == ("SUCCESS", "", "FAILURE")
-    assert sweep.status_states([]) == ("", "", "")
-
-
-def test_lakefile_never_auto_merges():
+def test_human_owned_files_never_auto_merge():
     head = "deadbee"
     required = {"correctness", "reuse"}
     green = {"correctness": "green", "reuse": "green"}
-    diff = {"lakefile.toml", "lake-manifest.json"}
     comments = _scoreboard(head, green)
 
-    assert not mfs.decide_from_comments(
-        comments, head, required, diff, "SUCCESS", "SUCCESS", scope="SUCCESS", merge_base_sha=MB)["merge"]
+    for path in ("pyproject.toml", "procyon.toml", "scripts/check_layout.py",
+                 ".github/workflows/ci.yml", "environment/container.lock", "README.md",
+                 "analyses-of-mine/x.py", "procyonx/x.py"):
+        d = mfs.decide_from_comments(comments, head, required, {"procyon/foo.py", path},
+                                     CHECKS, POLICY, merge_base_sha=MB)
+        assert d["review_safe"] and not d["merge"] and "needs human merge" in d["reason"], path
+    # The plans pin is the one human-owned file a machine-validated change may move.
+    assert mfs.decide_from_comments(comments, head, required, {"procyon/foo.py", "plans.lock"},
+                                    CHECKS, POLICY, merge_base_sha=MB)["merge"]
 
-    # Bot authorship does not grant a general infrastructure bypass.
-    workflow_diff = {".github/workflows/x.yml"}
-    assert not mfs.decide_from_comments(
-        comments, head, required, workflow_diff, "SUCCESS", "SUCCESS", scope="SUCCESS", merge_base_sha=MB)["merge"]
-
-
-# ---- merge-queue reservation ----
 
 _T0 = datetime.datetime(2026, 8, 11, 12, 0, tzinfo=datetime.timezone.utc)
 
 
-def _entry(number, minutes_ago, paths):
-    return {"number": number, "node_id": f"PR_{number}", "paths": paths,
-            "enqueued_at": (_T0 - datetime.timedelta(minutes=minutes_ago))
-            .isoformat().replace("+00:00", "Z")}
-
-
-def test_is_pin_moving_only_for_lake_pins():
-    assert sweep.is_pin_moving(["lake-manifest.json"])
-    assert sweep.is_pin_moving(["EpsilonEridani/Foo.lean", "lean-toolchain"])
-    assert not sweep.is_pin_moving(["EpsilonEridani/Foo.lean"])
-    assert not sweep.is_pin_moving([])
-
-
-def test_reservation_holder_none_without_a_pin_pr():
-    entries = [_entry(1, 5, ["EpsilonEridani/A.lean"]), _entry(2, 3, ["EpsilonEridani/B.lean"])]
-    assert sweep.reservation_holder(entries, _T0) is None
-    assert sweep.reservation_holder([], _T0) is None
-
-
-def test_reservation_holder_elects_the_earliest_pin_pr():
-    # Two bumps open at once must not dequeue each other in a loop: exactly one holds the queue,
-    # and it is the one that got there first.
-    entries = [_entry(10, 5, ["EpsilonEridani/A.lean"]),
-               _entry(20, 30, ["lake-manifest.json"]),
-               _entry(30, 60, ["lean-toolchain"])]
-    assert sweep.reservation_holder(entries, _T0) == 30
-
-
-def test_reservation_holder_lapses_a_stale_holder():
-    # A build takes 83-95 min; an entry far older than MAX_HOLD is stuck, and holding every other
-    # merge behind it is worse than releasing it.
-    entries = [_entry(30, 60, ["lean-toolchain"])]
-    assert sweep.reservation_holder(entries, _T0, datetime.timedelta(hours=3)) == 30
-    assert sweep.reservation_holder(entries, _T0, datetime.timedelta(minutes=30)) is None
-
-
-def test_reservation_holder_respects_the_budget():
-    entries = [_entry(30, 10, ["lean-toolchain"])]
-    assert sweep.reservation_holder(entries, _T0, exhausted=()) == 30
-    assert sweep.reservation_holder(entries, _T0, exhausted=(30,)) is None
-
-
-def test_count_evictions_ignores_our_own_reservation_removals():
-    # Booting a PR to clear the way for a bump emits the same removed_from_merge_queue event as a
-    # real eviction. Counting ours would escalate an innocent PR to update_branch and needs-rebase.
+def test_count_evictions_ignores_our_own_removals():
+    # Dequeuing a PR whose merge base moved while it was being enqueued emits the same
+    # removed_from_merge_queue event as a real eviction. Counting ours would escalate a PR the
+    # queue never rejected to update_branch and needs-rebase.
     cutoff = _T0 - datetime.timedelta(hours=1)
     at = (_T0 - datetime.timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
-    events = [{"event": "removed_from_merge_queue", "created_at": at, "actor": "epsiloneridani-review-bot"},
+    events = [{"event": "removed_from_merge_queue", "created_at": at, "actor": "procyon-review-bot"},
               {"event": "removed_from_merge_queue", "created_at": at, "actor": "github-merge-queue"}]
-    assert sweep.count_evictions(events, cutoff, app_login="epsiloneridani-review-bot") == 1
-    assert sweep.is_reservation_removal("Epsiloneridani-Review-Bot", "epsiloneridani-review-bot")
-    assert not sweep.is_reservation_removal(None, "epsiloneridani-review-bot")
+    assert sweep.count_evictions(events, cutoff, app_login="procyon-review-bot[bot]") == 1
+    assert sweep.count_evictions(events, cutoff) == 1          # the default bot identity
+    assert sweep.count_evictions(events, cutoff, app_login="another-bot") == 2
+    assert sweep.same_actor("Procyon-Review-Bot", "procyon-review-bot[bot]")
+    assert not sweep.same_actor(None, "procyon-review-bot")
+    assert not sweep.same_actor("", "")
 
 
-def _request(head, author="epsiloneridani-review-bot[bot]"):
-    return {"author": author, "body": f"Merge-queue recovery for head `{head[:7]}`.\n\n<!--epsiloneridani-rebase:v1 {head}-->"}
+def test_the_bot_identity_is_configurable():
+    from unittest.mock import patch
+    head = "a" * 40
+    mine = [_request(head, "my-review-app[bot]")]
+    assert sweep.rebase_request_heads(mine) == set()
+    with patch.dict(os.environ, {"PROCYON_REVIEW_BOT": "my-review-app[bot]"}):
+        assert sweep.rebase_request_heads(mine) == {head}
+        assert sweep.rebase_request_heads([_request(head)]) == set()
+        events = [{"event": "removed_from_merge_queue", "created_at": "2026-08-11T11:50:00Z",
+                   "actor": "my-review-app"}]
+        assert sweep.count_evictions(events, _T0 - datetime.timedelta(hours=1)) == 0
+
+
+def test_policy_from_env():
+    policy, required = sweep.policy_from_env({})
+    assert policy == mfs_merge.MergePolicy()
+    assert policy.prefixes == ("analyses/", "procyon/") and policy.allow_files == ("plans.lock",)
+    assert policy.required_checks == ("build",) and policy.reproduce_check == "reproduce"
+    # Every rubric of this checkout's README table must be green.
+    assert len(required) == 13 and {"correctness", "reproducibility", "presentation"} <= required
+    with tempfile.TemporaryDirectory() as d:
+        cfg = pathlib.Path(d) / "procyon.toml"
+        cfg.write_text('[paths]\nai_owned = ["analyses/", "procyon/", "notebooks/"]\n'
+                       'guarded = ["plans.lock", "environment.lock"]\n')
+        policy, _ = sweep.policy_from_env({"PATHS_CONFIG": str(cfg)})
+        assert policy.prefixes == ("analyses/", "procyon/", "notebooks/")
+        assert policy.allow_files == ("plans.lock", "environment.lock")
+        policy, _ = sweep.policy_from_env({
+            "PATHS_CONFIG": str(cfg), "MERGE_PREFIXES": "analyses/ procyon/",
+            "MERGE_ALLOW_FILES": "", "REQUIRED_CHECKS": "build analyses", "REPRODUCE_CHECK": ""})
+        assert policy.prefixes == ("analyses/", "procyon/") and policy.allow_files == ()
+        assert policy.required_checks == ("build", "analyses") and policy.reproduce_check == ""
+    for bad in ({"MERGE_PREFIXES": "analyses"}, {"PATHS_CONFIG": "/nonexistent/procyon.toml"},
+                {"RUBRICS_DIR": "/nonexistent"}):
+        try:
+            sweep.policy_from_env(bad)
+        except (ValueError, OSError):
+            continue
+        raise AssertionError(f"accepted {bad}")
+
+
+def _request(head, author="procyon-review-bot[bot]"):
+    return {"author": author, "body": f"Merge-queue recovery for head `{head[:7]}`.\n\n<!--procyon-rebase:v1 {head}-->"}
 
 
 def test_handoff_trust_and_head_binding():
@@ -529,7 +448,7 @@ def test_fork_handoff_retries_label_without_reposting_and_stops_at_head():
     def gh(args):
         calls.append(args)
         if args[:2] == ["pr", "comment"]:
-            comments.append({"author": "epsiloneridani-review-bot[bot]", "body": args[-1]})
+            comments.append({"author": "procyon-review-bot[bot]", "body": args[-1]})
         fail = label_fails and args[:2] == ["pr", "edit"]
         return SimpleNamespace(returncode=int(fail), stdout="", stderr="label error" if fail else "")
 
@@ -594,7 +513,7 @@ def test_main_hands_off_once_then_waits_until_push():
     def gh(args):
         mutations.append(args[:2])
         if args[:2] == ["pr", "comment"]:
-            comments.append({"author": "epsiloneridani-review-bot[bot]", "body": args[-1]})
+            comments.append({"author": "procyon-review-bot[bot]", "body": args[-1]})
         elif "--add-label" in args:
             labels.append({"name": "needs-rebase"})
         elif "--remove-label" in args:
@@ -606,7 +525,7 @@ def test_main_hands_off_once_then_waits_until_push():
     with patch.object(sweep, "REPO", "owner/repo"), patch.object(sweep, "DRY_RUN", False), \
             patch.object(sweep, "queue_entries", return_value=[]), \
             patch.object(sweep, "gh_json", gh_json), patch.object(sweep, "gh_jsonl", gh_jsonl), \
-            patch.object(sweep, "gh", gh), patch.object(sweep, "pr_diff", return_value=["EpsilonEridani/X.lean"]), \
+            patch.object(sweep, "gh", gh), patch.object(sweep, "pr_diff", return_value=["procyon/x.py"]), \
             patch.object(sweep, "decide_from_comments", return_value={"merge": True}) as gate:
         assert sweep.main() == 0
         assert mutations == [["pr", "comment"], ["pr", "edit"]]
@@ -651,7 +570,7 @@ def test_merge_base_is_rechecked_right_before_enqueue():
                 patch.object(sweep, "gh_json", gh_json), \
                 patch.object(sweep, "gh_jsonl", return_value=[]), \
                 patch.object(sweep, "current_head", return_value=head), \
-                patch.object(sweep, "pr_diff", return_value=["EpsilonEridani/X.lean"]), \
+                patch.object(sweep, "pr_diff", return_value=["procyon/x.py"]), \
                 patch.object(sweep, "decide_from_comments", return_value={"merge": True}), \
                 patch.object(sweep, "enqueue", return_value=True) as enq, \
                 patch.object(sweep, "dequeue", return_value=True) as deq, \
@@ -682,7 +601,7 @@ def test_up_to_date_eviction_waits_for_human_without_worker_request():
 
     def gh(args):
         if args[:2] == ["pr", "comment"]:
-            comments.append({"author": "epsiloneridani-review-bot[bot]", "body": args[-1]})
+            comments.append({"author": "procyon-review-bot[bot]", "body": args[-1]})
         return SimpleNamespace(returncode=0, stdout="", stderr="")
 
     with patch.object(sweep, "DRY_RUN", False), patch.object(sweep, "gh", gh):

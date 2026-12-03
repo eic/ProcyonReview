@@ -1,4 +1,4 @@
-# Review-cost analytics (`epsiloneridani-review-costs`)
+# Review-cost analytics (`procyon-review-costs`)
 
 Attribute the review engine's spend — **tokens *and* imputed dollars, tracked
 separately** — to the PRs it reviewed and to the lines of code that merged. It
@@ -16,13 +16,15 @@ It answers:
 
 | source | tokens | $ | when |
 |--------|:------:|:-:|------|
-| **data** a [EpsilonEridaniData](https://github.com/eic/EpsilonEridaniData) checkout | ✅ | ✅ | **canonical** — durable, public, reproducible (`--source data --data-dir …`) |
-| **store** `~/.cache/epsiloneridani-review/store/<repo>/` | ✅ | ✅ | the live engine cache — fast, local, single-machine |
+| **data** a checkout of the data repository | ✅ | ✅ | **canonical** — durable, reproducible (`--source data --data-dir …`) |
+| **store** `~/.cache/procyon-review/store/<repo>/` | ✅ | ✅ | the live engine cache — fast, local, single-machine |
 | **logs** `task-*.log` | ❌ | ✅ | last-resort fallback, dollars only (`--source logs --logs-dir …`) |
 
-The **data** source is the one to prefer: EpsilonEridaniData is the durable, public,
-append-only system of record, so anyone can clone it and reproduce the same
-numbers without access to a local cache. Each `records/runs/<pr>/<run_id>.json`
+The **data** source is the one to prefer where it exists: the data repository is
+what `archive.py` syncs records to, an append-only system of record, so anyone
+with a checkout reproduces the same numbers without access to a local cache.
+Procyon has no data repository yet and archiving is off by default
+(`docs/engine-integration.md`), so today only the store and the logs apply. Each `records/runs/<pr>/<run_id>.json`
 carries the full `usage` block, `started_at`, `model`, and the engine's
 `cost_usd`. It defaults to the **production** arm (the reviews that actually
 gated PRs); pass `--include-shadows` to also count the archived A/B experiment
@@ -38,8 +40,7 @@ prefers `data` when `--data-dir` is given, else the store, else logs — never
 mixing, so nothing is double-counted.
 
 ```bash
-git clone --depth 1 https://github.com/eic/EpsilonEridaniData /tmp/EpsilonEridaniData
-epsiloneridani-review-costs --source data --data-dir /tmp/EpsilonEridaniData all
+procyon-review-costs --source data --data-dir /path/to/data-checkout all
 ```
 
 ### Pricing — cost is derived from tokens, priced as of each run's date
@@ -88,18 +89,18 @@ figure sits far below tokens×list-price.
 
 ```bash
 # installed console script (after `pip install -e .` / uvx), or `python3 -m runner.costs`
-epsiloneridani-review-costs all            # ingest + refresh PRs + report
-epsiloneridani-review-costs all --graph    # also write ~/.cache/epsiloneridani-review/review-costs.svg
+procyon-review-costs all            # ingest + refresh PRs + report
+procyon-review-costs all --graph    # also write ~/.cache/procyon-review/review-costs.svg
 
-epsiloneridani-review-costs ingest                 # store (or logs) -> DB
-epsiloneridani-review-costs prs                      # PR outcomes/LOC from GitHub (cached)
-epsiloneridani-review-costs report --window week     # day|week
-epsiloneridani-review-costs report --csv out.csv     # per-PR CSV (tokens + $)
-epsiloneridani-review-costs graph --out g.svg         # dependency-free SVG (4 panels)
+procyon-review-costs ingest                 # store (or logs) -> DB
+procyon-review-costs prs                      # PR outcomes/LOC from GitHub (cached)
+procyon-review-costs report --window week     # day|week
+procyon-review-costs report --csv out.csv     # per-PR CSV (tokens + $)
+procyon-review-costs graph --out g.svg         # dependency-free SVG (4 panels)
 ```
 
-Defaults: DB and graph live under `~/.cache/epsiloneridani-review/`; `--repo` is
-`eic/EpsilonEridani`; `--store` defaults to that repo's store slug. PR author
+Defaults: DB and graph live under `~/.cache/procyon-review/`; `--repo` is
+`eic/Procyon`; `--store` defaults to that repo's store slug. PR author
 is read from the body trailer (`🤖 Prepared with Codex` / `Claude Code`), since
 commits land under the contributor's account.
 
@@ -111,6 +112,6 @@ commits land under the contributor's account.
 
 ```bash
 # most token-hungry rubrics
-sqlite3 ~/.cache/epsiloneridani-review/review-costs.db \
+sqlite3 ~/.cache/procyon-review/review-costs.db \
   "SELECT rubric, SUM(output_tokens) o FROM rubric_runs GROUP BY rubric ORDER BY o DESC;"
 ```

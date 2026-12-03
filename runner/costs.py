@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""costs.py — attribute Epsilon Eridani AI-review spend (tokens AND $) to PRs and merged LOC.
+"""costs.py — attribute Procyon AI-review spend (tokens AND $) to PRs and merged LOC.
 
 Three data sources, picked automatically:
 
-  * **data** (canonical) — a EpsilonEridaniData checkout, the durable/public/append-only
-    archive: ``records/runs/<pr>/<run_id>.json`` with a full ``usage`` block,
+  * **data** (canonical) — a checkout of the data repository `archive.py` syncs to (Procyon
+    has none yet), the durable append-only archive: ``records/runs/<pr>/<run_id>.json`` with a full ``usage`` block,
     ``started_at``, ``model`` and ``cost_usd``. Reproducible by anyone; defaults to
     the production arm and de-dupes by ``dedupe_key``. ``--source data --data-dir``.
-  * **store** — the engine's local cache, ``~/.cache/epsiloneridani-review/store/<repo>/``
+  * **store** — the engine's local cache, ``~/.cache/procyon-review/store/<repo>/``
     (``reviews/<pr>/<round>/<rubric>.json`` + ``ledger.json``). Fast and local but
     ephemeral and single-machine.
   * **logs** (fallback) — ``task-*.log`` ``ROUND n ... cost $X`` lines. Dollars
@@ -32,14 +32,14 @@ Only the REVIEW side is accounted, by request — authoring/fixing spend is igno
 Stdlib-only, matching the rest of the engine — it shells out to ``gh`` and reads
 the local store; no third-party Python dependencies.
 
-Usage (installed as the ``epsiloneridani-review-costs`` console script, or
+Usage (installed as the ``procyon-review-costs`` console script, or
 ``python3 -m runner.costs``)::
 
-    epsiloneridani-review-costs all                 # ingest + refresh PRs + report
-    epsiloneridani-review-costs ingest [--source auto|data|store|logs] [--data-dir PATH] [--store PATH]
-    epsiloneridani-review-costs prs                  # PR outcomes/LOC from GitHub (cached)
-    epsiloneridani-review-costs report [--window day|week] [--csv FILE]
-    epsiloneridani-review-costs graph [--out FILE]   # dependency-free SVG
+    procyon-review-costs all                 # ingest + refresh PRs + report
+    procyon-review-costs ingest [--source auto|data|store|logs] [--data-dir PATH] [--store PATH]
+    procyon-review-costs prs                  # PR outcomes/LOC from GitHub (cached)
+    procyon-review-costs report [--window day|week] [--csv FILE]
+    procyon-review-costs graph [--out FILE]   # dependency-free SVG
 """
 from __future__ import annotations
 
@@ -58,10 +58,10 @@ from pathlib import Path
 # from. (costs runs as `runner.costs` / `python3 -m runner.costs`, so this package import resolves.)
 from runner.pricing import load_price_windows as load_history
 
-CACHE = Path.home() / ".cache" / "epsiloneridani-review"
+CACHE = Path.home() / ".cache" / "procyon-review"
 DEFAULT_DB = CACHE / "review-costs.db"
 DEFAULT_OUT = CACHE / "review-costs.svg"
-DEFAULT_REPO = "eic/EpsilonEridani"
+DEFAULT_REPO = "eic/Procyon"
 SCHEMA_VERSION = 5
 
 # Cost is DERIVED, not a stored fact. We recompute every *estimated* (codex/pi) review from the
@@ -105,7 +105,7 @@ COST_RE = re.compile(
 
 
 def store_for(repo: str) -> Path:
-    return Path.home() / ".cache" / "epsiloneridani-review" / "store" / repo.replace("/", "__")
+    return Path.home() / ".cache" / "procyon-review" / "store" / repo.replace("/", "__")
 
 
 # --------------------------------------------------------------------------- DB
@@ -268,13 +268,13 @@ def ingest_store(con: sqlite3.Connection, store: Path) -> tuple[int, int]:
 
 
 def ingest_data(con: sqlite3.Connection, data_dir: Path, include_shadows: bool = False) -> tuple[int, int]:
-    """Read the durable public archive (a EpsilonEridaniData checkout): records/runs/<pr>/<run_id>.json.
-    This is the reproducible source — anyone can clone EpsilonEridaniData and get the same numbers,
+    """Read the durable archive (a checkout of the data repository): records/runs/<pr>/<run_id>.json.
+    This is the reproducible source — anyone with the checkout gets the same numbers,
     independent of a local cache. Defaults to the production arm (the reviews that gated PRs);
     pass include_shadows to also count the archived A/B experiment arms."""
     runs = data_dir / "records" / "runs"
     if not runs.is_dir():
-        raise FileNotFoundError(f"no records/runs under {data_dir} (clone eic/EpsilonEridaniData)")
+        raise FileNotFoundError(f"no records/runs under {data_dir} (expected a checkout of the data repository)")
     con.execute("DELETE FROM rubric_runs")
     con.execute("DELETE FROM review_rounds WHERE source='data'")
     history = load_history()
@@ -390,9 +390,9 @@ def ingest(con, source, store, logs_dir, data_dir=None, include_shadows=False, r
         chosen = "data" if have_data else "store" if have_store else "logs"
     if chosen == "data":
         if data_dir is None:
-            raise SystemExit("data source needs --data-dir (a EpsilonEridaniData checkout)")
+            raise SystemExit("data source needs --data-dir (a checkout of the data repository)")
         rounds, rubrics = ingest_data(con, data_dir, include_shadows)
-        return f"data: {rounds} rounds / {rubrics} rubric runs from EpsilonEridaniData (tokens + $)"
+        return f"data: {rounds} rounds / {rubrics} rubric runs from the data repository (tokens + $)"
     if chosen == "store":
         rounds, rubrics = ingest_store(con, store)
         return f"store: {rounds} rounds / {rubrics} rubric runs (tokens + $)"
@@ -563,7 +563,7 @@ def report(con, window="day", csv_path=None):
     src = con.execute("SELECT DISTINCT source FROM review_rounds").fetchall()
     src = ",".join(r[0] for r in src) or "—"
 
-    print("\n=== Epsilon Eridani review-cost report ===")
+    print("\n=== Procyon review-cost report ===")
     print(f"source: {src} · {n_rounds} rounds over {n_prs} PRs")
     if tok:
         ti = sum(d["it"] or 0 for d in s["rows"]); tc = sum(d["ct"] or 0 for d in s["rows"])
@@ -699,7 +699,7 @@ def graph(con, out):
          f'font-family="-apple-system,Helvetica,Arial,sans-serif">',
          f'<rect width="{W}" height="{H}" fill="#fafafa"/>',
          f'<text x="{pad}" y="28" font-size="18" font-weight="bold">'
-         f'Epsilon Eridani AI-review — tokens &amp; imputed $</text>']
+         f'Procyon AI-review — tokens &amp; imputed $</text>']
     sub = f'total {_esc(fmt_money(total))} · $/merged-LOC ${s["dollar_per_merged_loc"]:.4f} · ' \
           f'wasted {_esc(fmt_money(wasted))} ({100*wasted/total:.0f}%)'
     if tok:
@@ -801,9 +801,9 @@ def main(argv=None):
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.add_argument("--repo", default=DEFAULT_REPO)
     p.add_argument("--store", type=Path, default=None,
-                   help="review-engine store dir (default ~/.cache/epsiloneridani-review/store/<repo>)")
+                   help="review-engine store dir (default ~/.cache/procyon-review/store/<repo>)")
     p.add_argument("--data-dir", type=Path, default=None,
-                   help="EpsilonEridaniData checkout — the durable, public, reproducible source")
+                   help="checkout of the data repository — the durable, reproducible source")
     p.add_argument("--source", choices=["auto", "data", "store", "logs"], default="auto")
     p.add_argument("--include-shadows", action="store_true",
                    help="(data source) also count archived A/B shadow-arm runs")

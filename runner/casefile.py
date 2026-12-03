@@ -1,4 +1,4 @@
-"""epsiloneridani-review casefile — split from review.py (behaviour-preserving).
+"""procyon-review casefile — split from review.py (behaviour-preserving).
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 import hashlib
@@ -41,14 +41,17 @@ def patch_digest(diff_text):
 
 
 
-def carry_forward(state_map, head_sha, digest, rubrics_version=None):
+def carry_forward(state_map, head_sha, digest, rubrics_version=None, plans_sha=None):
     """Re-pin to HEAD every approval made on an earlier commit for the same patch (same
-    `patch_digest`) under the same rubric text (same `rubrics_version`). A verdict made on this
+    `patch_digest`) under the same rubric text (same `rubrics_version`) and against the same plans
+    (same `plans_sha`, the commit of the plans repository the head pins: the plan is the
+    specification, so an approval does not outlive a change of it). A verdict made on this
     exact change against this exact rubric has had this exact input as far as the diff goes; a
     stacked PR that takes its parent's squash-merged base by merge or rebase therefore keeps its
     approvals instead of re-earning every one of them. The base itself may have moved, so this is a
     deliberate trade of a full re-review for the CI build against the new base; the reviewer's
-    inspection of the surrounding tree is not repeated. Only approvals carry: a blocking verdict is
+    inspection of the surrounding tree is not repeated. A caller that does not know the plans
+    commit passes None on both occasions, and then the plans are not compared. Only approvals carry: a blocking verdict is
     re-judged on the new head as before, so a base change that fixes a finding is seen, and its
     thread never claims a head it was not made on. `reviewed_sha`/`approved_*` keep meaning where
     the model actually ran; `carried_from_sha` names that origin. Returns the rubrics carried,
@@ -63,6 +66,8 @@ def carry_forward(state_map, head_sha, digest, rubrics_version=None):
             continue
         if rubrics_version is not None and cf.get("approved_rubrics_version") != rubrics_version:
             continue
+        if cf.get("approved_plans_sha") != plans_sha:
+            continue
         cf["carried_from_sha"] = cf.get("reviewed_sha")
         cf["approved_sha"] = head_sha
         carried.append(rubric)
@@ -70,7 +75,8 @@ def carry_forward(state_map, head_sha, digest, rubrics_version=None):
 
 
 
-def update_case_file(state_map, rubric, res, head_sha, digest=None, rubrics_version=None):
+def update_case_file(state_map, rubric, res, head_sha, digest=None, rubrics_version=None,
+                     plans_sha=None):
     """Fold a finished rubric run into its persistent case file (= the scoreboard/staleness
     state and the compact context a later re-run audits instead of re-deriving)."""
     v = res.get("verdict_obj") or {}
@@ -92,6 +98,7 @@ def update_case_file(state_map, rubric, res, head_sha, digest=None, rubrics_vers
         cf["approved_sha"] = head_sha
         cf["approved_digest"] = digest
         cf["approved_rubrics_version"] = rubrics_version
+        cf["approved_plans_sha"] = plans_sha
         # A green result has no adverse finding that must be published before the scoreboard.
         # Drop a pending marker left by an earlier blocking result; closing an existing thread is
         # useful UI cleanup, but it is deliberately not part of the review-publication commit.
@@ -133,7 +140,7 @@ def build_reactivation_block(cf, reply_text=None):
             out.append(f"- {rep.get('by', 'author')}: {rep.get('body', '')}")
     if reply_text:
         out.append("\n## New author reply to address (untrusted author argument)")
-        out.append("Accept it only where the code, mathlib, the roadmap, or Lean output support "
+        out.append("Accept it only where the code, the plan, or the committed tables support "
                    "it; an unsupported argument does not clear a real finding.")
         out.append(reply_text)
     return "\n".join(out) + "\n"

@@ -34,7 +34,7 @@ _live = {"now": 0, "max": 0, "order": []}
 
 
 def _fake_runner(prompt, cwd, model, env):
-    marker = re.search(r"EPSILONERIDANI-VERDICT-\w+", prompt).group(0)
+    marker = re.search(r"PROCYON-VERDICT-\w+", prompt).group(0)
     rubric = re.search(r"ANGLE:(\S+)", prompt).group(1)
     verdict, secs = _PLAN.get(rubric, ("approve", 0.05))
     with _lock:
@@ -50,7 +50,7 @@ def _fake_runner(prompt, cwd, model, env):
         return {"returncode": 1, "is_error": True, "cost_usd": 0.0,
                 "text": "You've hit your session limit · resets 9:30pm (UTC)"}
     vo = {"verdict": verdict, "summary": f"{rubric} says {verdict}",
-          "findings": ([{"file": f"code/{rubric}.lean", "what": "x"}] if verdict != "approve" else [])}
+          "findings": ([{"file": f"code/{rubric}.py", "what": "x"}] if verdict != "approve" else [])}
     return {"returncode": 0, "text": f"analysis\n{marker}\n{json.dumps(vo)}", "cost_usd": COST,
             "usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 50}}
 
@@ -63,12 +63,12 @@ def _install_stubs():
 
 
 def _workspace():
-    d = pathlib.Path(tempfile.mkdtemp(prefix="epsiloneridani-parallel-"))
+    d = pathlib.Path(tempfile.mkdtemp(prefix="procyon-parallel-"))
     rd = d / "rubrics"; rd.mkdir()
     (rd / "_common.md").write_text("common rubric preamble\n")
     for r in RUBRICS:
         (rd / f"{r}.md").write_text(f"ANGLE:{r}\nreview angle for {r}\n")
-    (d / "diff.txt").write_text("diff --git a/code/x.lean b/code/x.lean\n+x\n")
+    (d / "diff.txt").write_text("diff --git a/code/x.py b/code/x.py\n+x\n")
     store = d / "store"; store.mkdir()
     return d, rd, store
 

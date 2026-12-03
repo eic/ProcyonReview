@@ -6,9 +6,9 @@ scoreboard headed "changes requested". Nothing in any artifact said "Not logged 
 carried that scoreboard before anyone looked. The fix is a classified `error_kind` -- a closed
 vocabulary, publishable anywhere -- rather than the raw stderr it is derived from.
 
-The raw stderr must not be published, and BOTH persisted sinks are public: the archive record goes
-to EpsilonEridaniData, and `--store` is a checkout of this repo's `reviews` branch which the review
-workflow commits and pushes. Until now the per-rubric store record carried `raw_stderr` and
+The raw stderr must not be published, and both persisted sinks can be: the archive record goes to
+a data repository when archiving is on, and upstream (EpsilonEridaniReview) commits `--store` to a
+public branch. Before this fix the per-rubric store record carried `raw_stderr` and
 `session_id` at top level and did leave the machine. These tests pin the stripper that closes that,
 including at depth, since attempts are nested inside the record.
 """
@@ -56,7 +56,7 @@ def test_public_record_keeps_everything_else():
 
     assert pub["returncode"] == 1 and pub["rubric"] == "correctness"
     assert pub["run_id"] == "r-2026-1384-correctness-abc123"
-    # The diagnosis survives, which is the whole point: this is what #105 needed and did not have.
+    # The diagnosis survives, which is the whole point: this is what EpsilonEridaniReview#105 needed and did not have.
     assert [a["error_kind"] for a in pub["attempts"]] == ["not_authenticated", "not_authenticated"]
     assert [a["secs"] for a in pub["attempts"]] == [0.9, 0.8]
 

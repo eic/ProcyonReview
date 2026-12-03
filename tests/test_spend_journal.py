@@ -3,12 +3,12 @@
 
 The worker paces its Claude rounds on the account's usage, and the usage endpoint answers most polls
 with 429. Every claude call's stream-json carries `rate_limit_event`s with the same utilization, so the
-worker keeps a per-account journal of them (EpsilonEridaniWorker `spend.jsonl`) and its agent runs
+worker keeps a per-account journal of them (upstream's EpsilonEridaniWorker `spend.jsonl`) and its agent runs
 already write to it. Review rounds spend on the same account; this pins that they report too.
 
 Pinned here:
 
-  1. Unset EPSILONERIDANI_CLAUDE_SPEND_JOURNAL: nothing is written (CI, a local run).
+  1. Unset PROCYON_CLAUDE_SPEND_JOURNAL: nothing is written (CI, a local run).
   2. Set: one line per call, with cost, tokens, and the latest reading per window, merged from the
      headline window and `unifiedWindows`.
   3. Readings are dated to the call's START, never later (the conservative side for the pacer).
@@ -38,7 +38,7 @@ def check(name, cond):
 
 
 RESULT = {"type": "result", "subtype": "success", "is_error": False,
-          "result": "EPSILONERIDANI-VERDICT-abc\n{\"verdict\": \"approve\"}",
+          "result": "PROCYON-VERDICT-abc\n{\"verdict\": \"approve\"}",
           "total_cost_usd": 1.25,
           "usage": {"input_tokens": 7, "output_tokens": 300, "cache_read_input_tokens": 9000,
                     "cache_creation_input_tokens": 50},
@@ -83,7 +83,7 @@ def main():
 
         # --- 2/3) set: one line, merged windows, dated to the call's start ---
         os.environ[reviewers.SPEND_JOURNAL_ENV] = journal
-        os.environ["EPSILONERIDANI_WORKER_ID"] = "worker99"
+        os.environ["PROCYON_WORKER_ID"] = "worker99"
         before = time.time()
         out = run([
             rate_event("five_hour", 0.30, 2000000000,
@@ -111,7 +111,7 @@ def main():
         seen = {w.get("seen") for w in rl.values()}
         check("every reading dated to the call's start",
               len(seen) == 1 and before - 0.01 <= next(iter(seen)) <= after + 0.01 and next(iter(seen)) == e.get("started"))
-        check("review result unaffected", out.get("cost_usd") == 1.25 and out.get("text", "").startswith("EPSILON"))
+        check("review result unaffected", out.get("cost_usd") == 1.25 and out.get("text", "").startswith("PROCYON-VERDICT-"))
 
         # --- 4) malformed values dropped; no result still journaled; unwritable path harmless ---
         os.remove(journal)
@@ -138,7 +138,7 @@ def main():
         except Exception as exc:  # noqa: BLE001
             check(f"unwritable journal does not fail the review ({exc!r})", False)
         os.environ.pop(reviewers.SPEND_JOURNAL_ENV, None)
-        os.environ.pop("EPSILONERIDANI_WORKER_ID", None)
+        os.environ.pop("PROCYON_WORKER_ID", None)
 
     print("\nall OK" if not fails else f"\n{fails} FAILED")
     return 1 if fails else 0

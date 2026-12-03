@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
-"""Write-time archival for the Epsilon Eridani review runner.
+"""Write-time archival for the Procyon review runner.
 
-Reviews are durable the moment they finish: the runner writes one JSON record per execution
-into a local OUTBOX (`<store>/outbox/`), and a separate sync step drains the outbox into a
-checkout of eic/EpsilonEridaniData (write-if-absent, commit, rebase, push). The split is
-load-bearing: a data-repo push outage must never fail an otherwise-good review, and in CI the
-outbox rides along in the reviews-branch store commit, so an unsynced record survives the
-runner and syncs on a later run.
+Off unless the caller asks for it (review.py --archive-dir; the CLI's --archive): Procyon has no
+data repository. When on, the runner writes one JSON record per execution into a local OUTBOX
+(`<store>/outbox/`), and a separate sync step drains the outbox into a checkout of a data
+repository the caller names (write-if-absent, commit, push). The split is load-bearing: a
+data-repo push outage must never fail an otherwise-good review, and an unsynced record stays in
+the outbox and syncs on a later run.
 
-Records are public: they are built by the caller from an explicit field allowlist (no provider
+Records are written to be public: they are built by the caller from an explicit field allowlist (no provider
 session ids, no raw stderr), and blob text passes through redact() here. Blobs (reviewed diffs,
 reviewer transcripts) are content-addressed under blobs/<aa>/<sha256>.gz so identical content
 is stored once and a later move to LFS/release assets is a file move, not a schema change.
 
 Usage as a library: archive_run / archive_round / archive_post.
-Usage as a command:  python3 archive.py sync --store <store> --data-dir <checkout> [--remote URL]
+Usage as a command:  python3 archive.py sync --store <store> --data-dir <checkout>
+                         (--data-repo owner/name | --remote URL)
 """
 import argparse
 import gzip
@@ -27,7 +28,8 @@ import shutil
 import subprocess
 import sys
 
-DATA_REPO = "eic/EpsilonEridaniData"
+# The data repository has no default: none exists for Procyon. A sync names one explicitly.
+DATA_REPO_ENV = "PROCYON_DATA_REPO"
 
 # Conservative scrubbing for blob text that may quote tool/CLI output: known credential shapes
 # and home paths. Records themselves never carry these fields, so this is defense in depth.
@@ -142,7 +144,7 @@ def _assert_no_lfs(data_dir):
     paths through LFS and git-lfs is absent, fail loudly rather than push broken pointer files."""
     ga = data_dir / ".gitattributes"
     if ga.is_file() and "filter=lfs" in ga.read_text() and not shutil.which("git-lfs"):
-        raise RuntimeError(f"{DATA_REPO} now uses Git LFS but git-lfs is not installed; install "
+        raise RuntimeError("the data repository now uses Git LFS but git-lfs is not installed; install "
                            "it before syncing to avoid committing corrupt pointer files")
 
 
@@ -195,8 +197,10 @@ def _drain(outbox, srcs):
             d.rmdir()
 
 
-def sync(outbox, data_dir, remote="", retries=5):
-    """Drain the outbox into a EpsilonEridaniData checkout and push.
+def sync(outbox, data_dir, remote="", retries=5, data_repo=""):
+    """Drain the outbox into a checkout of the data repository and push. `data_repo` (owner/name
+    on github.com) or `remote` (a URL) says which; an existing checkout at `data_dir` needs
+    neither and keeps its origin.
 
     Each attempt rebuilds the working branch on origin/main (fetch -> reset) instead of rebasing
     local commits onto it. The outbox is the source of truth and records are write-if-absent, so
@@ -204,13 +208,17 @@ def sync(outbox, data_dir, remote="", retries=5):
     wedge the checkout. Returns the number of files landed."""
     outbox = pathlib.Path(outbox)
     data_dir = pathlib.Path(data_dir)
-    url = remote or f"https://github.com/{DATA_REPO}"
+    url = remote or (f"https://github.com/{data_repo}" if data_repo else "")
+    name = data_repo or "the data repository"   # never the URL: it may carry a token
     if not (data_dir / ".git").is_dir():
+        if not url:
+            raise RuntimeError("no data repository named (--data-repo / --remote) and "
+                               f"{data_dir} is not a checkout of one; outbox kept")
         data_dir.parent.mkdir(parents=True, exist_ok=True)
         r = subprocess.run(["git", "clone", "-q", url, str(data_dir)],
                            text=True, capture_output=True)
         if r.returncode != 0:
-            raise RuntimeError(f"clone of {DATA_REPO} failed: {r.stderr[-500:]}")
+            raise RuntimeError(f"clone of {name} failed: {r.stderr[-500:]}")
     elif remote:
         _git(["remote", "set-url", "origin", remote], data_dir)
 
@@ -237,24 +245,27 @@ def sync(outbox, data_dir, remote="", retries=5):
         if not _git(["status", "--porcelain"], data_dir).stdout.strip():
             _drain(outbox, copied)  # everything already upstream
             return 0
-        _git(["-c", "user.name=epsiloneridani-archive", "-c",
-              "user.email=epsiloneridani-archive@users.noreply.github.com",
+        _git(["-c", "user.name=procyon-archive", "-c",
+              "user.email=procyon-archive@users.noreply.github.com",
               "commit", "-q", "-m", f"archive: {len(copied)} file(s) from outbox"], data_dir)
         push = _git(["push", "-q", "origin", "HEAD:main"], data_dir, check=False)
         if push.returncode == 0:
             _drain(outbox, copied)
             return len(copied)
         last = push.stderr.strip()[-300:]
-    raise RuntimeError(f"push to {DATA_REPO} failed after {retries} attempts; outbox kept for a "
+    raise RuntimeError(f"push to {name} failed after {retries} attempts; outbox kept for a "
                        f"later sync. last push error: {last or '(none)'}")
 
 
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("sync", help="drain <store>/outbox into a EpsilonEridaniData checkout and push")
+    s = sub.add_parser("sync", help="drain <store>/outbox into a data-repository checkout and push")
     s.add_argument("--store", required=True)
     s.add_argument("--data-dir", required=True)
+    s.add_argument("--data-repo", default=os.environ.get(DATA_REPO_ENV, ""),
+                   help=f"owner/name of the data repository to clone (default: ${DATA_REPO_ENV}; "
+                        "there is no built-in one)")
     s.add_argument("--remote", default="",
                    help="override the origin URL (e.g. a tokened https URL in CI)")
     a = ap.parse_args()
@@ -262,8 +273,8 @@ def main():
     if not outbox.is_dir():
         print("archive: no outbox; nothing to sync")
         return
-    n = sync(outbox, a.data_dir, a.remote)
-    print(f"archive: synced {n} file(s) to {DATA_REPO}")
+    n = sync(outbox, a.data_dir, a.remote, data_repo=a.data_repo)
+    print(f"archive: synced {n} file(s) to {a.data_repo or 'the data repository'}")
 
 
 if __name__ == "__main__":

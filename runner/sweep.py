@@ -1,33 +1,38 @@
 #!/usr/bin/env python3
 """Merge sweep: re-drive green PRs the merge queue evicted, so an eviction is never terminal.
 
-auto-merge.yml enqueues a green PR exactly once per triggering event (a push, a `/review` comment, or a
-fresh pr-build on that PR). GitHub's merge queue then retests the PR against the CURRENT main and, if
-that rebuild fails or the merge group cannot form, EVICTS it (`removed_from_merge_queue`). Nothing then
-re-drives an otherwise-idle green PR: no new push/comment/build fires, so it sits enqueued-once,
-evicted-once, and stranded — green on every rubric yet never merged. housekeeping.py only CLOSES PRs
-(and only blocking ones), so a wedged-but-green PR is closed by nothing; without this sweep it would
-strand forever. This runs on a schedule and re-drives them:
+Nothing in this repository runs this yet. It needs a merge queue on the code repository's main
+branch, a GitHub App that may enqueue, and a workflow to run it on a schedule; Procyon has none of
+the three (docs/engine-integration.md). It is kept, adapted and tested, as the other half of the
+merge gate.
 
-  enqueue        The default. For a green-at-head, EpsilonEridani/-only, mergeable PR that targets main and is
-                 not already in the queue, re-enqueue it. Cheap: it reuses the EXISTING head-pinned green
-                 review (no re-review, no API spend), and the queue's own rebuild-against-main is the
-                 real test. This rescues the common case — a transient eviction (a merge group that could
-                 not form, or a PR that has fallen behind a moving main but still builds on it).
+A merge job enqueues a green PR once per triggering event (a push, a `/review` comment, or a fresh
+CI run on that PR). GitHub's merge queue then retests the PR against the CURRENT main and, if that
+run fails or the merge group cannot form, EVICTS it (`removed_from_merge_queue`). Nothing then
+re-drives an otherwise-idle green PR: no new push/comment/build fires, so it sits enqueued-once,
+evicted-once, and stranded — green on every rubric yet never merged. This runs on a schedule and
+re-drives them:
+
+  enqueue        The default. For a green-at-head, mergeable PR that changes only what the merge
+                 policy allows, targets main and is not already in the queue, re-enqueue it. Cheap:
+                 it reuses the EXISTING head-pinned green review (no re-review, no API spend), and
+                 the queue's own run against main is the real test. This rescues the common case — a
+                 transient eviction (a merge group that could not form, or a PR that has fallen
+                 behind a moving main but still passes on it).
 
   update-branch  The escalation. If the queue has already evicted THIS head >= EVICT_ESCALATE times
                  (counted from the PR's removed_from_merge_queue timeline events after the head became
                  current), the queue has proven this commit cannot merge onto main — re-enqueuing only
-                 burns another merge_group build. Instead, update the branch onto main: that re-runs the
-                 build + review against current main, turning a wedged-green PR into a normal one. Only
+                 burns another merge_group run. Instead, update the branch onto main: that re-runs
+                 CI + review against current main, turning a wedged-green PR into a normal one. Only
                  when the PR is behind main (there is something to update); update-branch merges base into
                  head (the queue squash-merges, so the extra merge commit never reaches main).
 
-  flag           Fork updates are handed to the worker tending the PR: the upstream App cannot
-                 write contributor forks. If update-branch conflicts (e.g. two PRs added the same declaration), the PR needs
-                 human/worker reconciliation, not a retry: label it `needs-rebase`, comment once, and
-                 stop at this head. Workers use their existing per-PR rebase budget. A new head
-                 retires the request. Also used after repeated evictions when NOT behind main.
+  flag           Fork updates are handed to the worker tending the PR: the App cannot write
+                 contributor forks. If update-branch conflicts (e.g. two PRs changed the same
+                 lines), the PR needs human/worker reconciliation, not a retry: label it
+                 `needs-rebase`, comment once, and stop at this head. A new head retires the
+                 request. Also used after repeated evictions when NOT behind main.
 
 A `keep` label (also hold/wip/human/do-not-close) opts a PR out. Drafts, non-main bases, and PRs
 touching paths outside the merge policy are skipped. Every mutation is gated on DRY_RUN
@@ -35,8 +40,10 @@ and bound to the reviewed head, and a real execution failure exits nonzero; beni
 queued, head moved) do not. The merge decision is the SAME decide_from_comments the merge-only path
 uses, so the sweep can never enqueue something the normal gate would refuse.
 
-Env: GH_TOKEN (contents+pull-requests+issues+workflows write), REPO (owner/name), optional DRY_RUN=1, EVICT_ESCALATE,
-MERGE_PREFIX.
+Env: GH_TOKEN (contents+pull-requests+issues+workflows write), REPO (owner/name), optional
+DRY_RUN=1, EVICT_ESCALATE, PROCYON_REVIEW_BOT (the login the sweep acts as), and the merge policy
+(policy_from_env): PATHS_CONFIG, MERGE_PREFIXES, MERGE_ALLOW_FILES, REQUIRED_CHECKS,
+REPRODUCE_CHECK, ANALYSES_PREFIX, RUBRICS_DIR.
 """
 import datetime
 import json
@@ -45,9 +52,12 @@ import os
 import subprocess
 import sys
 
-from merge_from_scoreboard import decide_from_comments
+import checks as ci
+import merge
+from merge_from_scoreboard import RUBRICS_DIR, decide_from_comments
+from post import review_bot
 from pr_diff import pr_diff
-from review import DEFAULT_RUBRICS
+from rubrics import rubric_order
 
 REPO = os.environ.get("REPO", "")
 DRY_RUN = os.environ.get("DRY_RUN") == "1"
@@ -55,48 +65,72 @@ DRY_RUN = os.environ.get("DRY_RUN") == "1"
 # update-branch. 0 prior evictions => first re-enqueue; the queue rebuild is the real test. The default
 # (2) gives a transient eviction one more cheap retry before paying for an update-branch + re-review.
 EVICT_ESCALATE = int(os.environ.get("EVICT_ESCALATE", "2"))
-MERGE_PREFIX = os.environ.get("MERGE_PREFIX", "EpsilonEridani/")
-# A PR touching these gets the merge queue to itself while it is enqueued (see reservation_holder).
-PIN_PATHS = {"lake-manifest.json", "lean-toolchain"}
-# How long a holder may hold the queue. Its build takes 83-95 minutes, so an entry much older than
-# that is stuck rather than slow, and holding every other merge behind it is the expensive failure.
-MAX_HOLD = datetime.timedelta(hours=int(os.environ.get("MAX_HOLD_HOURS", "3")))
-# How many times ONE PR may take the queue, across all of its heads. EVICT_ESCALATE bounds retries
-# per head only: update_branch makes a NEW head, which resets eviction_cutoff and the count, so a
-# chronically-failing bump would otherwise reserve, fail, update, and reserve again without limit.
-MAX_RESERVATIONS = int(os.environ.get("MAX_RESERVATIONS", "3"))
-# Login of the App this runner acts as; queue removals BY it are reservation cleanup, not evictions.
-RESERVATION_ACTOR = os.environ.get("RESERVATION_ACTOR", "epsiloneridani-review-bot")
-LAPSED_LABEL = "queue-lapsed"
-EXHAUSTED_LABEL = "queue-exhausted"
 KEEP_LABELS = {"keep", "hold", "wip", "human", "do-not-close"}
 NEEDS_REBASE_LABEL = "needs-rebase"
 EPOCH = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc)
-REBASE_MARKER_RE = re.compile(r"^<!--epsiloneridani-rebase:v1 ([0-9a-f]{40})-->$", re.M)
-STALLED_MARKER_RE = re.compile(r"^<!--epsiloneridani-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
+REBASE_MARKER_RE = re.compile(r"^<!--procyon-rebase:v1 ([0-9a-f]{40})-->$", re.M)
+STALLED_MARKER_RE = re.compile(r"^<!--procyon-merge-stalled:v1 ([0-9a-f]{40})-->$", re.M)
 STALLED_COMMENT = (
     "Merge-queue recovery for head `{sha}`: repeated queue evictions, but this branch already "
     "includes current `main`. A maintainer needs to inspect the merge-group failure; no worker "
     "rebase is requested. The sweep will wait at this head. Add `keep` to pause recovery.\n\n"
-    "<!--epsiloneridani-merge-stalled:v1 {head}-->")
+    "<!--procyon-merge-stalled:v1 {head}-->")
 REBASE_COMMENT = (
     "Merge-queue recovery for head `{sha}`: {reason} "
-    "The author or their worker should merge current `main`, reconcile overlapping declarations, "
-    "and push only after the build and axiom checks pass. This request uses the worker's existing "
-    "per-PR rebase-attempt budget; exhaustion requires human attention. The sweep will wait on this head "
+    "The author or their worker should merge current `main`, reconcile the overlapping changes, "
+    "and push only after CI passes on the result. A worker spends its own per-PR rebase budget on "
+    "this; exhaustion requires human attention. The sweep will wait on this head "
     "instead of retrying the same operation. A new head returns to normal CI and review. "
-    "Workers predating this handoff support need a EpsilonEridaniWorker update and restart. "
     "The fork push credential must permit workflow changes inherited from main. "
-    "Add `keep` to pause recovery.\n\n<!--epsiloneridani-rebase:v1 {head}-->")
+    "Add `keep` to pause recovery.\n\n<!--procyon-rebase:v1 {head}-->")
 
 
-def rebase_request_heads(comments, *, stalled=False):
+def same_actor(a, b):
+    """Whether two logins name one actor, with any `[bot]` suffix stripped from both: an App acting
+    through the API appears as its slug in some payloads and as `slug[bot]` in others, and the two
+    must not read as different actors."""
+    def bare(s):
+        s = (s or "").strip().lower()
+        return s[:-5] if s.endswith("[bot]") else s
+    return bool(bare(a)) and bare(a) == bare(b)
+
+
+def rebase_request_heads(comments, *, stalled=False, bot=None):
     """Only the sweep App can issue a head-bound handoff to contributor workers."""
     marker = STALLED_MARKER_RE if stalled else REBASE_MARKER_RE
-    return {head for c in comments if c.get("author") == "epsiloneridani-review-bot[bot]"
+    bot = bot or review_bot()
+    return {head for c in comments if same_actor(c.get("author"), bot)
             and (c.get("body") or "").startswith("Merge-queue recovery for head `")
             for head in marker.findall(c.get("body") or "")}
 
+
+def policy_from_env(env=None):
+    """(MergePolicy, required rubrics) from the environment; a workflow configures the sweep there.
+
+      PATHS_CONFIG       a TRUSTED procyon.toml (the base branch's); its [paths] lists are the default
+      MERGE_PREFIXES     whitespace-separated AI-owned prefixes, overriding the config's ai_owned
+      MERGE_ALLOW_FILES  whitespace-separated exact paths, overriding the config's guarded
+      REQUIRED_CHECKS    whitespace-separated check names (default: build)
+      REPRODUCE_CHECK    the reproduce job's name (default: reproduce); set but empty turns it off
+      ANALYSES_PREFIX    where the analyses live (default: analyses/)
+      RUBRICS_DIR        the rubrics that must all be green (default: this checkout's rubrics/)
+
+    Raises ValueError on a bad config, prefix or rubrics directory."""
+    env = os.environ if env is None else env
+    prefixes, allow = merge.DEFAULT_PREFIXES, merge.DEFAULT_ALLOW
+    if env.get("PATHS_CONFIG"):
+        prefixes, allow = merge.load_paths_config(env["PATHS_CONFIG"])
+    if env.get("MERGE_PREFIXES"):
+        prefixes = tuple(env["MERGE_PREFIXES"].split())
+    if "MERGE_ALLOW_FILES" in env:
+        allow = tuple(env["MERGE_ALLOW_FILES"].split())
+    policy = merge.MergePolicy(
+        prefixes=tuple(prefixes), allow_files=tuple(allow),
+        required_checks=tuple(env.get("REQUIRED_CHECKS", "").split())
+        or merge.DEFAULT_REQUIRED_CHECKS,
+        reproduce_check=env.get("REPRODUCE_CHECK", merge.DEFAULT_REPRODUCE_CHECK),
+        analyses_prefix=env.get("ANALYSES_PREFIX", merge.DEFAULT_ANALYSES_PREFIX))
+    return policy, set(rubric_order(env.get("RUBRICS_DIR") or RUBRICS_DIR))
 
 
 def gh(args):
@@ -155,18 +189,19 @@ def eviction_cutoff(head_dt, force_push_dts):
     return max([head_dt, *force_push_dts])
 
 
-def count_evictions(events, cutoff, app_login=RESERVATION_ACTOR):
+def count_evictions(events, cutoff, app_login=None):
     """removed_from_merge_queue timeline events after `cutoff` — how many times the QUEUE kicked this
     head. The timeline event carries no SHA, so the cutoff is how we scope it to the current head.
 
-    Removals made by our own App are excluded: the reservation dequeues other PRs to clear the way
-    for a pin-moving one, and GitHub records that as the same `removed_from_merge_queue` event.
-    Counting those would make an innocent booted PR look repeatedly rejected and escalate it to
-    update_branch and eventually `needs-rebase`, for something it did not do."""
+    Removals made by our own App are excluded: the sweep dequeues a PR whose merge base moved while
+    it was being enqueued (recheck_after_enqueue), and GitHub records that as the same
+    `removed_from_merge_queue` event. Counting those would make a PR the queue never rejected look
+    repeatedly rejected and escalate it to update_branch and eventually `needs-rebase`."""
+    app_login = app_login or review_bot()
     return sum(1 for e in events
                if e.get("event") == "removed_from_merge_queue"
                and parse_ts(e.get("created_at")) > cutoff
-               and not is_reservation_removal(e.get("actor"), app_login))
+               and not same_actor(e.get("actor"), app_login))
 
 
 def classify_update(returncode, output):
@@ -185,45 +220,6 @@ def classify_update(returncode, output):
     if "422" in low or "unprocessable" in low:
         return "skip"
     return "error"
-
-
-def is_pin_moving(paths):
-    """True if a PR moves the Lake pins. Such a PR's merge-group build rebuilds everything (83-95
-    min), so anything landing under it that the new mathlib deprecates evicts it; it gets the queue
-    to itself. `merge.py:changed_paths` parses diff text, but queue entries expose files directly."""
-    return bool(PIN_PATHS & set(paths or ()))
-
-
-def reservation_holder(entries, now, max_hold=MAX_HOLD, exhausted=()):
-    """Pure policy: which PR, if any, holds the merge queue? Returns its number or None.
-
-    Exactly ONE holder: the pin-moving entry enqueued earliest, so two open bumps cannot dequeue each
-    other in a loop — the later one is blocked like any other PR. A holder that has been queued longer
-    than `max_hold` has LAPSED (the build takes 83-95 min, so a much older entry is stuck, not slow)
-    and stops reserving, as does one whose PR is in `exhausted` (already spent its reservation budget;
-    see MAX_RESERVATIONS). `entries` items are dicts with number/enqueued_at/paths.
-    """
-    pins = [e for e in entries or ()
-            if is_pin_moving(e.get("paths")) and e.get("number") not in set(exhausted)]
-    pins = [e for e in pins if now - parse_ts(e.get("enqueued_at")) <= max_hold]
-    if not pins:
-        return None
-    return min(pins, key=lambda e: (parse_ts(e.get("enqueued_at")), e.get("number")))["number"]
-
-
-def is_reservation_removal(actor_login, app_login=RESERVATION_ACTOR):
-    """True if a queue removal was made BY US (the reservation dequeuing to clear the queue) rather
-    than by the queue rejecting the PR. count_evictions must not count these: GitHub emits
-    `removed_from_merge_queue` for API removals too, so an innocent PR booted to make room for a bump
-    would otherwise look repeatedly evicted and be escalated to update_branch and `needs-rebase`.
-
-    Compared with any `[bot]` suffix stripped from both sides: an App acting through the API appears
-    as its slug in some payloads and as `slug[bot]` in others, and the two must not read as different
-    actors here — a miss would silently start counting our own removals as evictions."""
-    def bare(s):
-        s = (s or "").strip().lower()
-        return s[:-5] if s.endswith("[bot]") else s
-    return bool(actor_login) and bare(actor_login) == bare(app_login)
 
 
 # Enqueue outcomes that are NOT failures: the PR is already in the queue (a concurrent auto-merge
@@ -246,16 +242,12 @@ def decide_action(*, merge_ok, in_queue, evictions_at_head, behind, escalate=EVI
     """Pure policy: given the merge gate's verdict and the PR's queue history, what should the sweep do?
     Returns (action, reason) with action in {skip, enqueue, update_branch, flag}.
 
-      not green / not EpsilonEridani-only ....... skip (decide_from_comments already refused it)
+      not green / outside the policy ..... skip (decide_from_comments already refused it)
       already in the merge queue ......... skip (it is progressing)
       evicted < escalate times ........... enqueue (re-enqueue; the queue rebuild is the real test)
       evicted >= escalate, behind main ... update_branch (queue proved this head cannot merge; re-test
                                            + re-review against current main)
       evicted >= escalate, not behind .... flag (an eviction the sweep cannot resolve by updating)
-
-    The merge-queue reservation is NOT decided here: main() skips a reserved-out PR before fetching
-    its state, since paying several API calls per PR for a decision we already know would cost more
-    than it is worth over the ~90 minutes a bump holds the queue.
     """
     if not merge_ok:
         return "skip", "not mergeable by the gate"
@@ -273,24 +265,12 @@ def decide_action(*, merge_ok, in_queue, evictions_at_head, behind, escalate=EVI
 
 # ---- gh-backed gather + execute ----
 
-def pr_paths(pr):
-    """Every path a PR changes, via the paginated REST endpoint.
-
-    NOT the GraphQL `files` connection: it caps at 100 per page, and a bump is precisely the PR that
-    exceeds that (the v4.34.0-rc1 bump changed 143 files), so reading pin-moving-ness from one page
-    would either truncate or, with a fail-closed check, abort the sweep on the one PR it exists for.
-    """
-    rows = gh_jsonl(["api", "--paginate", f"/repos/{REPO}/pulls/{pr}/files?per_page=100",
-                     "--jq", ".[] | {filename}"])
-    return [r.get("filename") for r in rows]
-
-
 def queue_entries():
-    """Every merge-queue entry for main: number, PR node id, enqueue time and changed paths.
+    """Every merge-queue entry for main: number, PR node id and enqueue time.
 
     FAILS CLOSED. A truncated connection or a partial GraphQL response would otherwise read as "the
-    queue is empty" — which, for the reservation, means "no bump is holding it" and lets everything
-    merge under a bump. So `hasNextPage` on the entries connection, or any top-level `errors`, raises.
+    queue is empty", and the sweep would re-enqueue what is already queued. So `hasNextPage` on the
+    entries connection, or any top-level `errors`, raises.
     """
     q = gh_json(["api", "graphql", "-f", "query="
                  '{repository(owner:"%s",name:"%s"){mergeQueue(branch:"main"){'
@@ -309,7 +289,7 @@ def queue_entries():
         if not pr:
             continue
         out.append({"number": pr["number"], "node_id": pr.get("id"),
-                    "enqueued_at": n.get("enqueuedAt"), "paths": pr_paths(pr["number"])})
+                    "enqueued_at": n.get("enqueuedAt")})
     return out
 
 
@@ -330,7 +310,7 @@ def pull_is_queued(node_id):
 
 
 def dequeue(pr, node_id):
-    """Remove a PR from the merge queue, to clear the way for a pin-moving PR's rebuild.
+    """Remove a PR from the merge queue: the diff it was enqueued for is no longer the reviewed one.
 
     NOTE the mutation takes `id`, not `pullRequestId` as enqueuePullRequest does, and it is the PULL
     REQUEST's node id, not the queue entry's. Benign outcomes differ from enqueue's too: the entry
@@ -352,7 +332,7 @@ def dequeue(pr, node_id):
     out = (r.stdout or "") + (r.stderr or "")
     low = out.lower()
     if r.returncode == 0 and "errors" not in low:
-        print(f"dequeued #{pr} (making way for the pin-moving PR)")
+        print(f"dequeued #{pr}")
         return True
     if any(b in low for b in ("not in the queue", "not in the merge queue", "already merged",
                               "could not resolve", "not found")):
@@ -367,61 +347,6 @@ def dequeue(pr, node_id):
         return False
     print(f"#{pr}: unexpected dequeue failure: {out.strip()}", file=sys.stderr)
     return False
-
-
-def reservations_spent(pr):
-    """How many times this PR has been kicked out of the queue, across ALL of its heads.
-
-    This is the reservation budget, and it must be per PR rather than per head: EVICT_ESCALATE
-    bounds retries at one head only, and its escalation (update_branch) creates a NEW head, which
-    moves eviction_cutoff and resets that count to zero. Without a per-PR bound a chronically
-    failing bump would reserve, fail, update, and reserve again indefinitely, holding roughly half
-    of all queue time. Our own reservation removals are excluded, as in count_evictions."""
-    tl = gh_jsonl(["api", "--paginate", f"/repos/{REPO}/issues/{pr}/timeline?per_page=100",
-                   "--jq", ".[] | {event, created_at, actor: .actor.login}"])
-    return sum(1 for e in tl if e.get("event") == "removed_from_merge_queue"
-               and not is_reservation_removal(e.get("actor")))
-
-
-def mark(pr, label):
-    """Add a label, creating it if the repo lacks it. Idempotent enough for a per-run notice."""
-    if DRY_RUN:
-        print(f"[dry-run] would label #{pr} {label}")
-        return True
-    r = gh(["pr", "edit", str(pr), "--repo", REPO, "--add-label", label])
-    if r.returncode != 0:
-        gh(["label", "create", label, "--repo", REPO, "--force", "--color", "D93F0B",
-            "--description", "Merge-queue reservation: released, see the sweep log"])
-        r = gh(["pr", "edit", str(pr), "--repo", REPO, "--add-label", label])
-    if r.returncode != 0:
-        print(f"#{pr}: could not label {label}: {r.stderr.strip()}", file=sys.stderr)
-        return False
-    return True
-
-
-def reconcile_reservation(entries, holder):
-    """Enforce the reservation: with a holder present, no other entry may sit in the queue.
-
-    Run on EVERY invocation, not only just after enqueuing the holder. The two enqueue paths
-    (this sweep and merge-only.yml) mutate the queue independently, so a check-then-act race can
-    leave an ordinary entry beside the holder; reconciling converges without a lock, and it also
-    recovers when a job dies between enqueuing the holder and clearing the queue."""
-    failures = 0
-    for e in entries:
-        if e["number"] != holder:
-            failures += not dequeue(e["number"], e["node_id"])
-    return failures
-
-
-def status_states(rollup):
-    """Read authoritative commit STATUSES posted by trusted base CI from
-    a statusCheckRollup. Missing -> '' -> the gate refuses (decide_merge)."""
-    def state(ctx):
-        for s in rollup or []:
-            if s.get("__typename") == "StatusContext" and s.get("context") == ctx:
-                return s.get("state") or ""
-        return ""
-    return state("build"), state("bump-guard"), state("scope")
 
 
 def current_head(pr):
@@ -548,10 +473,10 @@ def reconcile_rebase_request(pr, head, labels, comments):
 
 
 def recover_branch(pr, head, is_fork, comments):
-    """The upstream installation cannot write a fork; its own worker has that access."""
+    """The App's installation cannot write a fork; the fork's own worker has that access."""
     if is_fork is True:
         return flag(pr, head, comments, reason=(
-            "The upstream App cannot update this contributor-owned fork. "
+            "The review App cannot update this contributor-owned fork. "
             "This is an access boundary, not evidence of a merge conflict."))
     if is_fork is not False:
         print(f"#{pr}: cannot determine head-repository ownership; refusing update", file=sys.stderr)
@@ -566,7 +491,11 @@ def main():
     if not REPO:
         print("merge-sweep: REPO env is required", file=sys.stderr)
         return 1
-    required = set(DEFAULT_RUBRICS)
+    try:
+        policy, required = policy_from_env()
+    except (ValueError, OSError) as e:
+        print(f"merge-sweep: bad merge policy ({e})", file=sys.stderr)
+        return 1
     failures = 0
     suffix = " [dry-run]" if DRY_RUN else ""
     try:
@@ -580,39 +509,9 @@ def main():
     cand = [p for p in prs if p.get("isDraft") is False and not has_keep_label(p)]
     print(f"merge-sweep: {len(cand)} candidate PR(s); {len(in_queue)} already queued{suffix}")
 
-    # The merge-queue reservation. A pin-moving PR rebuilds everything (83-95 min), and anything
-    # landing under it that the new mathlib deprecates evicts it, so it gets the queue to itself.
-    labels_by_pr = {p["number"]: {(l.get("name") or "").lower() for l in (p.get("labels") or [])}
-                    for p in prs}
-    exhausted = {n for n, ls in labels_by_pr.items() if EXHAUSTED_LABEL in ls}
-    now = datetime.datetime.now(datetime.timezone.utc)
-    holder = reservation_holder(entries, now, MAX_HOLD, exhausted)
-    if holder is not None and reservations_spent(holder) >= MAX_RESERVATIONS:
-        print(f"#{holder}: has taken the merge queue {MAX_RESERVATIONS}x without landing; "
-              f"labelling {EXHAUSTED_LABEL} and releasing the queue")
-        failures += not mark(holder, EXHAUSTED_LABEL)
-        exhausted.add(holder)
-        holder = reservation_holder(entries, now, MAX_HOLD, exhausted)
-    # A pin-moving entry too old to be merely slow is stuck: release the queue and say so.
-    for e in entries:
-        if (is_pin_moving(e.get("paths")) and e["number"] != holder
-                and e["number"] not in exhausted
-                and now - parse_ts(e.get("enqueued_at")) > MAX_HOLD):
-            print(f"#{e['number']}: held the merge queue longer than {MAX_HOLD}; "
-                  f"dequeuing and labelling {LAPSED_LABEL}")
-            failures += not dequeue(e["number"], e["node_id"])
-            failures += not mark(e["number"], LAPSED_LABEL)
-    if holder is not None:
-        print(f"merge-sweep: merge queue reserved for pin-moving #{holder}; "
-              "clearing other entries and holding new ones")
-        failures += reconcile_reservation(entries, holder)
-
     for p in cand:
         n = p["number"]
         if n in in_queue:
-            continue
-        if holder is not None:
-            print(f"#{n}: skip — merge queue reserved for pin-moving #{holder}")
             continue
         try:
             v = gh_json(["pr", "view", str(n), "--repo", REPO, "--json",
@@ -636,11 +535,11 @@ def main():
             if not merge_base:
                 raise RuntimeError("no merge base from the compare API")
             paths = pr_diff(REPO, n, head, merge_base)
-            ci_build, bump_guard, scope = status_states(v.get("statusCheckRollup"))
-            decision = decide_from_comments(comments, head, required, paths, ci_build, bump_guard,
-                                            MERGE_PREFIX, scope=scope, merge_base_sha=merge_base)
+            decision = decide_from_comments(comments, head, required, paths,
+                                            ci.from_rollup(v.get("statusCheckRollup")), policy,
+                                            merge_base_sha=merge_base)
             if not decision["merge"]:
-                continue   # not green at head / not EpsilonEridani-only — the normal gate would not merge it
+                continue   # not green at head / outside the policy — the normal gate would not merge it
             behind = int((cmp or {}).get("behind_by") or 0)
             head_dt = parse_ts((gh_json(["api", f"/repos/{REPO}/commits/{head}"]) or {})
                                .get("commit", {}).get("committer", {}).get("date"))

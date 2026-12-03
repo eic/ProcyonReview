@@ -3,14 +3,15 @@
 
 This is the property the rest of the module is built on and it was not true. `run_claude` passed
 `--allowedTools Read Grep Glob`, which grants permission WITHIN whatever tool set exists; it does
-not restrict the set. The reviewer therefore still had Bash, and used it: of 427 traced tool calls
-across 20 rubric runs, 295 were Bash and 278 of those succeeded. Reproduced directly, in the shape
+not restrict the set. The reviewer therefore still had Bash, and used it: upstream
+(EpsilonEridaniReview) counted 427 traced tool calls across 20 rubric runs, of which 295 were Bash and
+278 of those succeeded. Reproduced directly, in the shape
 reviewer_env builds — `claude -p --disable-slash-commands --allowedTools Read Grep Glob` answering
 "SHELL_IS_AVAILABLE".
 
-Why it matters, in this module's own words. reviewer_env: the isolation is load-bearing "with
-public transcripts and no redaction gate, a prompt-injected reviewer must have nothing worth
-leaking", with the residual being that "a reviewer can still read its OWN key via
+Why it matters, in this module's own words. reviewer_env: the isolation is load-bearing because
+transcripts may be published with no redaction gate, so "a prompt-injected reviewer must have
+nothing worth leaking", with the residual being that "a reviewer can still read its OWN key via
 /proc/self/environ". A shell, plus the egress a reviewer needs to reach its provider, turns that
 residual into a direct exfiltration path. run_pi already states the intended property for the
 OpenRouter reviewers: "a read-only tool set (PI_TOOLS, no bash) means it has no shell to leak it

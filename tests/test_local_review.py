@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""`epsiloneridani-review --local DIR` reviews an unpushed commit as a pre-push check.
+"""`procyon-review --local DIR` reviews an unpushed commit as a pre-push check.
 
 A fixing agent can run the rubrics it was asked to clear against its own commit before pushing,
 instead of pushing, waiting for a full review round, and finding out then. These tests drive
@@ -10,6 +10,8 @@ cli.main() against a throwaway git repository, with GitHub and the engine stubbe
   2. nothing shared is touched: scratch store, no archive, no sync, no review-in-progress marker,
      no post, and manual mode so every requested rubric runs;
   3. an unpushed commit claims no CI result;
+  3b. the plans are staged at the commit the local head pins in plans.lock, from the checkout's own
+     plans/ when it holds that commit and by a fetch of that one commit otherwise;
   4. the final line is `LOCAL-REVIEW: PASS (...)` only when every requested rubric is green, and
      names the others otherwise;
   5. --local refuses --post.
@@ -42,25 +44,35 @@ def git(repo, *args):
 
 
 def make_repo(root):
+    """A code checkout with a base commit and one unpushed commit on top, and inside it a `plans/`
+    checkout (ignored, as the code repository's own .gitignore has it) with two commits, the
+    first of which the code pins. Returns (repo, base, head, pinned plans commit)."""
     repo = root / "checkout"
     repo.mkdir()
     git(repo, "init", "-q", "-b", "main")
     git(repo, "config", "user.email", "t@example.com")
     git(repo, "config", "user.name", "t")
-    (repo / "EpsilonEridani").mkdir()
-    (repo / "EpsilonEridani" / "A.lean").write_text("theorem a : True := trivial\n")
-    (repo / "lake-manifest.json").write_text(json.dumps({"packages": [
-        {"name": "Staged", "url": "https://example.invalid/Staged", "rev": "a" * 40, "inherited": False},
-        {"name": "Missing", "url": "https://example.invalid/Missing", "rev": "b" * 40, "inherited": False}]}))
-    (repo / ".gitignore").write_text("/.lake\n")
-    (repo / ".lake" / "packages" / "Staged").mkdir(parents=True)
-    (repo / ".lake" / "packages" / "Staged" / "Lemma.lean").write_text("theorem staged : True := trivial\n")
+    plans = repo / "plans"
+    plans.mkdir()
+    git(plans, "init", "-q", "-b", "main")
+    git(plans, "config", "user.email", "t@example.com")
+    git(plans, "config", "user.name", "t")
+    (plans / "plan.md").write_text("the pinned plan\n")
+    git(plans, "add", "-A")
+    git(plans, "commit", "-q", "-m", "plan")
+    pinned = git(plans, "rev-parse", "HEAD")
+    (plans / "plan.md").write_text("a later plan the code does not implement yet\n")
+    git(plans, "commit", "-q", "-am", "later")
+    (repo / "procyon").mkdir()
+    (repo / "procyon" / "a.py").write_text("a = 1\n")
+    (repo / "plans.lock").write_text(f'repository = "eic/ProcyonAnalyses"\ncommit = "{pinned}"\n')
+    (repo / ".gitignore").write_text("/plans/\n")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "base")
     base = git(repo, "rev-parse", "HEAD")
-    (repo / "EpsilonEridani" / "A.lean").write_text("theorem a : True := trivial\ntheorem b : True := trivial\n")
+    (repo / "procyon" / "a.py").write_text("a = 1\nb = 2\n")
     git(repo, "commit", "-q", "-am", "the unpushed fix")
-    return repo, base, git(repo, "rev-parse", "HEAD")
+    return repo, base, git(repo, "rev-parse", "HEAD"), pinned
 
 
 def drive(argv, states):
@@ -75,9 +87,10 @@ def drive(argv, states):
             work = pathlib.Path(cmd[cmd.index("--tool-cwd") + 1])
             seen["work"] = work
             seen["diff"] = (work / "diff.txt").read_text()
-            seen["code"] = (work / "code" / "EpsilonEridani" / "A.lean").read_text()
-            staged = work / "upstream" / "Staged" / "Lemma.lean"
-            seen["staged"] = staged.read_text() if staged.is_file() else None
+            seen["code"] = (work / "code" / "procyon" / "a.py").read_text()
+            staged = work / "plans" / "plan.md"
+            seen["plan"] = staged.read_text() if staged.is_file() else None
+            seen["plans_git"] = (work / "plans" / ".git").exists()
             (store / "ledger.json").write_text(json.dumps(
                 {"days": {}, "prs": {"7": {"rounds": [{"states": states}]}}}))
             (work / "scoreboard.md").write_text("scoreboard\n")
@@ -111,7 +124,7 @@ def drive(argv, states):
         setattr(cli, k, v)
     cli.shutil.which = fake_which
     old_argv, out, code = sys.argv, io.StringIO(), None
-    sys.argv = ["epsiloneridani-review", *argv]
+    sys.argv = ["procyon-review", *argv]
     try:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             cli.main()
@@ -127,11 +140,10 @@ def drive(argv, states):
 
 def main():
     global BASE
-    root = pathlib.Path(tempfile.mkdtemp(prefix="epsiloneridani-local-review-"))
-    repo, BASE, head = make_repo(root)
-    roadmap = root / "roadmap"; roadmap.mkdir()
-    common = ["7", "--repo", "owner/repo", "--local", str(repo), "--roadmap-dir", str(roadmap),
-              "--repo-dir", str(RUNNER.parent), "--no-upstream", "--reviewer", "claude",
+    root = pathlib.Path(tempfile.mkdtemp(prefix="procyon-local-review-"))
+    repo, BASE, head, pinned = make_repo(root)
+    common = ["7", "--repo", "owner/repo", "--local", str(repo),
+              "--repo-dir", str(RUNNER.parent), "--reviewer", "claude",
               "--rubrics", "correctness,reuse"]
 
     print("1-3) local head, nothing shared touched")
@@ -139,16 +151,25 @@ def main():
     cmd = seen["engine"] or []
     check("the engine ran", bool(cmd), code)
     check("reviews the local head", cmd[cmd.index("--head-sha") + 1] == head if cmd else False)
-    check("diff is the local change", "+theorem b" in seen.get("diff", ""), seen.get("diff", "")[:200])
-    check("code staged at the local head", "theorem b" in seen.get("code", ""))
+    check("diff is the local change", "+b = 2" in seen.get("diff", ""), seen.get("diff", "")[:200])
+    check("code staged at the local head", "b = 2" in seen.get("code", ""))
     check("manual mode", cmd[cmd.index("--mode") + 1] == "manual" if cmd else False)
     check("never posts", "--no-post" in cmd and "--post" not in cmd)
     check("no archive", "--archive-dir" not in cmd)
     check("scratch store inside the workspace",
           pathlib.Path(cmd[cmd.index("--store") + 1]).parent == seen.get("work") if cmd else False)
     check("no review-in-progress marker", not seen["coordinated"])
-    check("no CI result claimed", cmd[cmd.index("--ci-build") + 1] == "" if cmd else False)
+    check("no CI result claimed", "--ci-checks-file" not in cmd, cmd)
     check("only the requested rubrics", cmd[cmd.index("--rubrics") + 1] == "correctness,reuse" if cmd else False)
+
+    print("3b) the plans at the commit the local head pins")
+    check("the engine is told the pinned commit",
+          cmd[cmd.index("--plans-sha") + 1] == pinned if "--plans-sha" in cmd else False, cmd)
+    check("the pinned plan is staged, not the checkout's newer one",
+          seen.get("plan") == "the pinned plan\n", seen.get("plan"))
+    check("no .git in the staged plans", seen.get("plans_git") is False)
+    check("no fetch for a pin the plans checkout holds",
+          not any("ProcyonAnalyses" in f for f in seen["fetches"]), seen["fetches"])
 
     print("4) the verdict line")
     check("PASS when the requested rubrics are green", out.strip().endswith("LOCAL-REVIEW: PASS (correctness, reuse)"),
@@ -163,14 +184,20 @@ def main():
           out.strip().endswith("LOCAL-REVIEW: FAIL (no rubric verdicts were recorded; see the log above)"),
           out.strip().splitlines()[-1:])
 
-    print("4b) upstream sources from .lake/packages")
-    upstream = [a for a in common if a != "--no-upstream"]
-    seen, out, _ = drive(upstream, {"correctness": "green", "reuse": "green"})
+    print("4b) a plans checkout without the pinned commit")
+    (repo / "plans.lock").write_text(f'repository = "eic/ProcyonAnalyses"\ncommit = "{"e" * 40}"\n')
+    git(repo, "commit", "-q", "-am", "pin a plans commit this checkout does not have")
+    seen, out, _ = drive(common, {"correctness": "green", "reuse": "green"})
     cmd = seen["engine"] or []
-    check("the staged dependency is passed to the engine", "Staged=upstream/Staged" in cmd, cmd[-6:])
-    check("its source came from the checkout", seen.get("staged") == "theorem staged : True := trivial\n")
-    check("no fetch for the staged dependency", not any("Staged" in f for f in seen["fetches"]), seen["fetches"])
-    check("a dependency missing there is fetched as usual", any("Missing" in f for f in seen["fetches"]), seen["fetches"])
+    check("the pinned commit is fetched from the plans repository",
+          any("fetch" in f and "e" * 40 in f for f in seen["fetches"]), seen["fetches"])
+    check("and that is the commit the engine is told",
+          cmd[cmd.index("--plans-sha") + 1] == "e" * 40 if "--plans-sha" in cmd else False, cmd)
+    (repo / "plans.lock").write_text('repository = "someone/Else"\ncommit = "' + "e" * 40 + '"\n')
+    git(repo, "commit", "-q", "-am", "pin another repository")
+    seen, _, code = drive(common, {})
+    check("a lock naming another repository stops the run", code == 1 and seen["engine"] is None, code)
+    git(repo, "reset", "-q", "--hard", "HEAD~2")
 
     print("5) never posts")
     _, _, code = drive([*common, "--post"], {})

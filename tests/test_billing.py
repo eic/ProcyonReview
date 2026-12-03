@@ -29,11 +29,11 @@ _VERDICTS = {}   # rubric -> "approve" | "request_changes" | "block"; set per sc
 def _fake_runner(prompt, cwd, model, env):
     """Stand in for run_claude/run_codex/run_pi: find which rubric this prompt is for (each rubric
     file carries an ANGLE:<name> sentinel), echo the one-time marker, and emit the desired verdict."""
-    marker = re.search(r"EPSILONERIDANI-VERDICT-\w+", prompt).group(0)
+    marker = re.search(r"PROCYON-VERDICT-\w+", prompt).group(0)
     rubric = re.search(r"ANGLE:(\S+)", prompt).group(1)
     verdict = _VERDICTS.get(rubric, "approve")
     vo = {"verdict": verdict, "summary": f"{rubric} says {verdict}",
-          "findings": ([{"file": f"code/{rubric}.lean", "what": "x"}]
+          "findings": ([{"file": f"code/{rubric}.py", "what": "x"}]
                        if verdict != "approve" else [])}
     text = f"analysis for {rubric}\n{marker}\n{json.dumps(vo)}"
     return {"returncode": 0, "text": text, "cost_usd": COST,
@@ -50,12 +50,12 @@ def _install_stubs():
 
 
 def _workspace(rubrics):
-    d = pathlib.Path(tempfile.mkdtemp(prefix="epsiloneridani-billing-"))
+    d = pathlib.Path(tempfile.mkdtemp(prefix="procyon-billing-"))
     rd = d / "rubrics"; rd.mkdir()
     (rd / "_common.md").write_text("common rubric preamble\n")
     for r in rubrics:
         (rd / f"{r}.md").write_text(f"ANGLE:{r}\nreview angle for {r}\n")
-    (d / "diff.txt").write_text("diff --git a/code/x.lean b/code/x.lean\n+x\n")
+    (d / "diff.txt").write_text("diff --git a/code/x.py b/code/x.py\n+x\n")
     (d / "code").mkdir()
     store = d / "store"; store.mkdir()
     return d, rd, store
@@ -128,7 +128,7 @@ def main():
     check("spend = 1*COST", round(led["days"][today()], 6), round(COST, 6))
     check("correctness blocking", pr["rounds"][0]["states"]["correctness"], "blocking_block")
 
-    # --- C: #1943 shape: a blocker persisted before the crash, another rubric resumes. The final
+    # --- C: the shape upstream calls #1943: a blocker persisted before the crash, another rubric resumes. The final
     # plan must include BOTH the rubric that ran and the carried blocker whose thread never landed.
     print("C. recovered round publishes a carried blocker that did not re-run")
     _VERDICTS.clear(); _VERDICTS.update(reuse="approve")
@@ -136,7 +136,7 @@ def main():
     _seed(store, {"correctness": {
         "rubric": "correctness", "provider": "claude", "model": "m",
         "verdict": "request_changes", "summary": "persisted before SIGTERM",
-        "findings": [{"file": "code/x.lean", "issue": "x"}],
+        "findings": [{"file": "code/x.py", "issue": "x"}],
         "reviewed_sha": HEAD, "run_id": "r-crashed", "thread": None,
         "author_replies": []}})
     plan_path, threads_dir = d / "plan.json", d / "threads"
@@ -157,9 +157,9 @@ def main():
     _seed(store, {"correctness": {
         "rubric": "correctness", "provider": "claude", "model": "m",
         "verdict": "request_changes", "summary": "new finding body",
-        "findings": [{"file": "code/x.lean", "issue": "x"}],
+        "findings": [{"file": "code/x.py", "issue": "x"}],
         "reviewed_sha": HEAD, "run_id": "r-new", "pending_thread_run_id": "r-new",
-        "thread": {"comment_id": 41, "path": "code/x.lean"}, "author_replies": []}},
+        "thread": {"comment_id": 41, "path": "code/x.py"}, "author_replies": []}},
         rounds=[{"round": 1, "mode": "commit", "ts": "2026-01-01T00:00:00Z", "cost": 1}])
     plan_path = d / "plan.json"
     led = _run(store, rd, d / "diff.txt", mode="commit", rubrics=["correctness"],

@@ -11,10 +11,31 @@ permissions:
 jobs:
   tests:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.11 is the oldest Python the engine supports (pyproject.toml).
+        python-version: ["3.11", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
+      # The engine is dependency-free; pytest is needed only for tests/test_rubrics.py.
       - run: python3 -m pip install pytest
-      - run: python3 -m pytest -q tests/test_rubrics.py
+      - name: Byte-compile the engine
+        run: python3 -m py_compile runner/*.py
+      - name: Rubrics and their documentation
+        run: python3 -m pytest -q tests/test_rubrics.py
+      # Every other test file is a script that exits nonzero on failure. Run each one, so a
+      # new test file is run without being listed here.
+      - name: Engine tests
+        run: |
+          status=0
+          for test in tests/test_*.py; do
+            [ "$test" = tests/test_rubrics.py ] && continue
+            echo "::group::$test"
+            python3 "$test" || { status=1; echo "::error file=$test::$test failed"; }
+            echo "::endgroup::"
+          done
+          exit $status

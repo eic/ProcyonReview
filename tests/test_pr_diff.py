@@ -24,7 +24,7 @@ import merge  # noqa: E402
 import pr_diff  # noqa: E402
 
 N_FILES = 320
-ODD_NAMES = ["EpsilonEridani/\u00c9tale.lean", "outside\nnewline.txt"]
+ODD_NAMES = ["procyon/\u00c9tale.py", "outside\nnewline.txt"]
 
 
 def _git(repo, *args):
@@ -50,34 +50,34 @@ def _fixture(root):
     _git(src, "init", "-q", "-b", "main")
     _git(src, "config", "uploadpack.allowFilter", "true")
     _git(src, "config", "uploadpack.allowAnySHA1InWant", "true")
-    lib = src / "EpsilonEridani"
+    lib = src / "procyon"
     lib.mkdir()
     for i in range(N_FILES):
-        (lib / f"F{i:03}.lean").write_text(f"theorem t{i} : True := trivial\n")
-    (lib / "Moved.lean").write_text("".join(f"-- line {k}\n" for k in range(20)))
-    (lib / "Gone.lean").write_text("theorem gone : True := trivial\n")
+        (lib / f"F{i:03}.py").write_text(f"t{i} = 0\n")
+    (lib / "Moved.py").write_text("".join(f"# line {k}\n" for k in range(20)))
+    (lib / "Gone.py").write_text("gone = 0\n")
     (src / "script.sh").write_text("#!/bin/sh\necho hi\n")
     (src / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256)))
-    (src / "NoEol.lean").write_text("theorem noeol : True := trivial")
+    (src / "NoEol.py").write_text("noeol = 0")
     fork = _commit(src, "base")
 
     _git(src, "checkout", "-q", "-b", "pr")
     for i in range(N_FILES):
-        (lib / f"F{i:03}.lean").write_text(f"theorem t{i} : True := by trivial\n")
-    (lib / "Moved.lean").rename(lib / "Renamed.lean")
-    (lib / "Gone.lean").unlink()
+        (lib / f"F{i:03}.py").write_text(f"t{i} = 1\n")
+    (lib / "Moved.py").rename(lib / "Renamed.py")
+    (lib / "Gone.py").unlink()
     (src / "script.sh").chmod(0o755)
     (src / "logo.png").write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(255, -1, -1)))
-    (src / "NoEol.lean").write_text("theorem noeol : True := by trivial")
+    (src / "NoEol.py").write_text("noeol = 1")
     # A PR cannot hide a change from the reviewer by marking it binary: its own attributes are not
     # read.
-    (src / ".gitattributes").write_text("*.lean -diff\n")
+    (src / ".gitattributes").write_text("*.py -diff\n")
     for name in ODD_NAMES:   # names git quotes in patch headers
         (src / name).write_text("x\n")
     head = _commit(src, "pr")
 
     _git(src, "checkout", "-q", "main")
-    (src / "MainOnly.lean").write_text("theorem mainOnly : True := trivial\n")
+    (src / "MainOnly.py").write_text("main_only = 0\n")
     base_tip = _commit(src, "main moves on")
     return src.resolve().as_uri(), fork, head, base_tip
 
@@ -111,20 +111,20 @@ def test_large_pr_diff_is_three_dot_and_complete():
         text = diff.decode()
         assert text.count("\ndiff --git ") + text.startswith("diff --git ") == N_FILES + 8, text[:400]
         assert len(paths) == len(set(paths)) == N_FILES + 9          # a rename lists both sides
-        assert {"EpsilonEridani/F000.lean", f"EpsilonEridani/F{N_FILES - 1:03}.lean", "EpsilonEridani/Moved.lean",
-                "EpsilonEridani/Renamed.lean", "EpsilonEridani/Gone.lean", "script.sh", "logo.png",
-                "NoEol.lean", ".gitattributes", *ODD_NAMES} == set(paths) - {
-                    f"EpsilonEridani/F{i:03}.lean" for i in range(1, N_FILES - 1)}
+        assert {"procyon/F000.py", f"procyon/F{N_FILES - 1:03}.py", "procyon/Moved.py",
+                "procyon/Renamed.py", "procyon/Gone.py", "script.sh", "logo.png",
+                "NoEol.py", ".gitattributes", *ODD_NAMES} == set(paths) - {
+                    f"procyon/F{i:03}.py" for i in range(1, N_FILES - 1)}
         # The machine-read list agrees with the patch headers wherever git does not quote a name,
         # and has the quoted ones the header parser cannot see.
         assert set(paths) - set(ODD_NAMES) == merge.changed_paths(text)
-        assert "MainOnly.lean" not in paths          # merge-base semantics, not base tip vs head
-        assert "rename from EpsilonEridani/Moved.lean\nrename to EpsilonEridani/Renamed.lean\n" in text
+        assert "MainOnly.py" not in paths          # merge-base semantics, not base tip vs head
+        assert "rename from procyon/Moved.py\nrename to procyon/Renamed.py\n" in text
         assert "deleted file mode 100644" in text
         assert "old mode 100644\nnew mode 100755\n" in text
         assert "Binary files a/logo.png and b/logo.png differ\n" in text
-        assert "+theorem noeol : True := by trivial\n\\ No newline at end of file\n" in text
-        assert "+theorem t0 : True := by trivial\n" in text   # .gitattributes `-diff` ignored
+        assert "+noeol = 1\n\\ No newline at end of file\n" in text
+        assert "+t0 = 1\n" in text   # .gitattributes `-diff` ignored
         # Same bytes as a plain git diff in the source repo, with GitHub's a/ b/ prefixes and
         # abbreviation: nothing in the fetch changes the output.
         expect = _git(pathlib.Path(d) / "src", "diff", "--no-color", "-M",
@@ -208,7 +208,7 @@ def test_disk_cap_is_checked_after_a_fast_exit():
 def test_oversized_text_diff_fails_clearly():
     big = "".join(f"line {i}\n" for i in range(200_000)).encode()    # ~2.3 MB
     with tempfile.TemporaryDirectory() as d:
-        url, base, head = _two_commits(pathlib.Path(d), {"a.lean": b"x\n"}, {"big.lean": big})
+        url, base, head = _two_commits(pathlib.Path(d), {"a.py": b"x\n"}, {"big.py": big})
         try:
             _diff(url, base, head, limit=1 << 20)
         except RuntimeError as e:
@@ -216,13 +216,13 @@ def test_oversized_text_diff_fails_clearly():
         else:
             raise AssertionError("no size error")
         diff, paths = _diff(url, base, head)          # well within the real limit
-        assert len(diff) > len(big) and paths == ["big.lean"]
+        assert len(diff) > len(big) and paths == ["big.py"]
 
 
 def test_binary_file_is_summarised_not_streamed():
     blob = os.urandom(3 << 20)                                    # 3 MB, NUL bytes throughout
     with tempfile.TemporaryDirectory() as d:
-        url, base, head = _two_commits(pathlib.Path(d), {"a.lean": b"x\n"}, {"blob.bin": blob})
+        url, base, head = _two_commits(pathlib.Path(d), {"a.py": b"x\n"}, {"blob.bin": blob})
         diff, paths = _diff(url, base, head, limit=1 << 20)
         assert b"Binary files /dev/null and b/blob.bin differ\n" in diff and len(diff) < 1000
         assert paths == ["blob.bin"]
@@ -232,7 +232,7 @@ def test_binary_file_is_summarised_not_streamed():
 def test_download_cap_refuses_an_oversized_blob():
     blob = os.urandom(3 << 20)
     with tempfile.TemporaryDirectory() as d:
-        url, base, head = _two_commits(pathlib.Path(d), {"a.lean": b"x\n"}, {"blob.bin": blob})
+        url, base, head = _two_commits(pathlib.Path(d), {"a.py": b"x\n"}, {"blob.bin": blob})
         try:
             _diff(url, base, head, fetch_limit=1 << 20)
         except RuntimeError as e:
@@ -247,8 +247,8 @@ def test_diff_never_fetches_lazily():
     # Only the prefetched changed blobs are ever downloaded: skip the prefetch and the diff must
     # fail on the missing contents rather than fetch them itself.
     with tempfile.TemporaryDirectory() as d:
-        url, base, head = _two_commits(pathlib.Path(d), {"a.lean": b"x\n"},
-                                       {"a.lean": b"y\n"})
+        url, base, head = _two_commits(pathlib.Path(d), {"a.py": b"x\n"},
+                                       {"a.py": b"y\n"})
         assert b"+y\n" in _diff(url, base, head)[0]
         with patch.object(pr_diff, "_changed_blobs", return_value=[]):
             try:

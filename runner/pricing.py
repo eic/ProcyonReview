@@ -1,4 +1,4 @@
-"""epsiloneridani-review pricing — split from review.py (behaviour-preserving).
+"""procyon-review pricing — split from review.py (behaviour-preserving).
 
 Run as a script (runner/ on sys.path), so imports are flat siblings, not package-relative."""
 
@@ -25,24 +25,22 @@ AGY_MODEL = "gemini-3.1-pro"
 # family alongside claude/codex, selectable as --providers/--reviewer deepseek|minimax.
 # Pay-per-token, so they run only when explicitly named — never auto-drawn. Add a row here
 # and the provider is usable with no other change. Ids are env-overridable; each is its
-# provider's strongest agentic, tool-using model on OpenRouter. (DeepSeek-Prover-V2 /
-# ByteDance Seed-Prover are whole-proof search systems, not tool-using agents, and aren't
-# served on OpenRouter, so they cannot drive `pi`.)
+# provider's strongest agentic, tool-using model on OpenRouter.
 # Ids are env-overridable; the worker (round.sh) overrides the *authoring* model with
-# DEEPSEEK_MODEL / MINIMAX_MODEL, so accept those too (with a EPSILONERIDANI_-prefixed form taking
+# DEEPSEEK_MODEL / MINIMAX_MODEL, so accept those too (with a PROCYON_-prefixed form taking
 # precedence) — a single `DEEPSEEK_MODEL=…` then pins both authoring and review to one id.
 OPENROUTER_MODELS = {
-    "deepseek": (os.environ.get("EPSILONERIDANI_DEEPSEEK_MODEL") or os.environ.get("DEEPSEEK_MODEL")
+    "deepseek": (os.environ.get("PROCYON_DEEPSEEK_MODEL") or os.environ.get("DEEPSEEK_MODEL")
                  or "deepseek/deepseek-v4-pro"),
-    "minimax": (os.environ.get("EPSILONERIDANI_MINIMAX_MODEL") or os.environ.get("MINIMAX_MODEL")
+    "minimax": (os.environ.get("PROCYON_MINIMAX_MODEL") or os.environ.get("MINIMAX_MODEL")
                 or "minimax/minimax-m3"),
-    "grok": (os.environ.get("EPSILONERIDANI_GROK_MODEL") or os.environ.get("GROK_MODEL")
+    "grok": (os.environ.get("PROCYON_GROK_MODEL") or os.environ.get("GROK_MODEL")
              or "x-ai/grok-4.3"),
 }
 
 # Model pricing is loaded from prices.json (the single source of truth — edit there, never here).
 # It is a DATED table: each model maps to a list of rate windows. The engine bills at the *newest*
-# window per model; the analysis (epsiloneridani-review-costs) prices each past run at the window covering
+# window per model; the analysis (procyon-review-costs) prices each past run at the window covering
 # its run date. review.py runs from the engine checkout, so the file always sits beside it. The
 # daily budget and every archived run's cost_usd derive from these rates.
 PRICES_PATH = pathlib.Path(__file__).resolve().parent / "prices.json"
@@ -50,7 +48,7 @@ PRICES_PATH = pathlib.Path(__file__).resolve().parent / "prices.json"
 
 def load_price_windows():
     """The dated price table {model: [window, ...]} straight from prices.json. Shared by the engine
-    (newest window per model) and the cost analytics (epsiloneridani-review-costs, dated per run)."""
+    (newest window per model) and the cost analytics (procyon-review-costs, dated per run)."""
     return json.loads(PRICES_PATH.read_text()).get("models", {})
 
 

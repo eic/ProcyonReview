@@ -1,22 +1,20 @@
 #!/usr/bin/env python3
-"""`epsiloneridani-review` — run the Epsilon Eridani AI review on a PR with your own subscription.
+"""`procyon-review` — run the Procyon AI review on a PR with your own subscription.
 
-This is the user-facing front end to the same review engine CI runs (`runner/review.py` +
-`runner/post.py`). Where CI bills the Anthropic / OpenAI APIs, this drives the locally
-logged-in `claude` and `codex` CLIs, so the inference runs on *your* subscription at no
-metered cost. You stay the trusted party: it reviews read-only, posts under your own GitHub
-identity, and defaults to a dry run that prints the verdicts without touching the PR.
+This is the user-facing front end to the review engine (`runner/review.py` + `runner/post.py`).
+It drives the locally logged-in `claude` and `codex` CLIs, so the inference runs on *your*
+subscription at no metered cost. You stay the trusted party: it reviews read-only, posts under
+your own GitHub identity, and defaults to a dry run that prints the verdicts without touching
+the PR.
 
-    epsiloneridani-review 42                 # review PR #42, print the verdicts (no posting)
-    epsiloneridani-review 42 --post          # also post the scoreboard + threads as you
-    epsiloneridani-review 42 --rubrics scope,correctness,reuse --no-upstream
+    procyon-review 42                 # review PR #42, print the verdicts (no posting)
+    procyon-review 42 --post          # also post the scoreboard + threads as you
+    procyon-review 42 --rubrics correctness,scope,reuse
 
-It assembles the same reviewer workspace CI does — the PR source at its head, the roadmap, and
-(unless --no-upstream) the source of every direct dependency at its pinned commit (Mathlib,
-Physlib, TauCeti) for grep — then invokes the engine in
-`--auth subscription` mode. The rubrics and engine come from a checkout of THIS repo
-(EpsilonEridaniReview): the one you ran from if it is a checkout, else a cached shallow clone, so the
-rubrics always match the engine.
+It assembles the reviewer workspace — the PR source at its head and the plans repository at the
+commit that head pins in `plans.lock` — then invokes the engine in `--auth subscription` mode.
+The rubrics and engine come from a checkout of THIS repo (ProcyonReview): the one you ran from if
+it is a checkout, else a cached shallow clone, so the rubrics always match the engine.
 
 Prerequisites on PATH and logged in: `git`, `gh` (`gh auth login`), `claude` (Claude
 subscription) and/or `codex` (ChatGPT subscription). Each rubric is judged by whichever of the
@@ -34,6 +32,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 import uuid
 
 # review.py's abort status when the provider itself is unusable. Duplicated rather than imported:
@@ -42,11 +41,14 @@ import uuid
 # reason to arrange). tests/test_provider_down.py pins the two definitions together.
 PROVIDER_DOWN_EXIT = 3
 
-REVIEW_REPO = "eic/EpsilonEridaniReview"
-DEFAULT_CODE_REPO = "eic/EpsilonEridani"
-DEFAULT_ROADMAP_REPO = "eic/EpsilonEridaniRoadmaps"
+REVIEW_REPO = "eic/ProcyonReview"
+DEFAULT_CODE_REPO = "eic/Procyon"
+DEFAULT_PLANS_REPO = "eic/ProcyonAnalyses"
+# The code repository's pin of the plans repository: TOML with exactly `repository` and `commit`
+# (the code repository's scripts/check_layout.py is the authority on its format).
+PLANS_LOCK = "plans.lock"
 CACHE_DIR = pathlib.Path(
-    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))) / "epsiloneridani-review"
+    os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache"))) / "procyon-review"
 
 # A "review in progress" marker comment de-contends concurrent reviewers without any write access
 # beyond commenting: an independent reviewer may have repo write NOWHERE, but anyone who can review a
@@ -58,15 +60,15 @@ CACHE_DIR = pathlib.Path(
 # de-contention key. Trust is NOT gated on author association, matching the scoreboard merge gate:
 # a forged marker can at worst delay a review by its TTL — no inference runs, no data lands —
 # so honoring anyone's marker is what lets a fleet of non-collaborators coordinate at all.
-COORD_MARKER = "epsiloneridani-review-in-progress"
-COORD_RE = re.compile(r"<!--epsiloneridani-review-in-progress (.*?)-->", re.S)
-COORD_TTL = int(os.environ.get("EPSILONERIDANI_REVIEW_INPROGRESS_TTL", "1800"))  # 30 min; > a slow review
+COORD_MARKER = "procyon-review-in-progress"
+COORD_RE = re.compile(r"<!--procyon-review-in-progress (.*?)-->", re.S)
+COORD_TTL = int(os.environ.get("PROCYON_REVIEW_INPROGRESS_TTL", "1800"))  # 30 min; > a slow review
 COORD_SETTLE_S = 5.0  # let simultaneously-posted markers propagate before inference starts
 COORD_SETTLE_POLL_S = 0.5
 
 
 def die(msg):
-    print(f"epsiloneridani-review: {msg}", file=sys.stderr)
+    print(f"procyon-review: {msg}", file=sys.stderr)
     sys.exit(1)
 
 
@@ -87,26 +89,91 @@ def need(tool, hint):
         die(f"`{tool}` not found on PATH. {hint}")
 
 
-def direct_dependencies(manifest_text):
-    """The direct dependencies of a Lake manifest: the packages it does not mark `inherited`
-    (Lake marks a dependency's own dependencies inherited), each as {name, url, rev}. The same
-    definition EpsilonEridani's bump guard uses. Malformed entries are skipped, not guessed at."""
+def read_plans_lock(text):
+    """(repository, commit) from the text of a `plans.lock`, under the rules the code repository's
+    own check applies: exactly the keys `repository` (`<owner>/<name>`) and `commit` (40 lower-case
+    hex digits). Raises ValueError otherwise. The file is the PR author's, so both values are read
+    as data: the caller compares the repository with the one it was told to trust and never
+    fetches from the one named here."""
     try:
-        packages = json.loads(manifest_text).get("packages", [])
-    except (json.JSONDecodeError, AttributeError):
-        return []
-    deps = []
-    for pkg in packages if isinstance(packages, list) else []:
-        if not isinstance(pkg, dict) or pkg.get("inherited") is not False:
-            continue
-        name, url, rev = pkg.get("name"), pkg.get("url"), pkg.get("rev")
-        if all(isinstance(v, str) and v for v in (name, url, rev)):
-            deps.append({"name": name.strip("«»"), "url": url, "rev": rev})
-    return deps
+        lock = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as e:
+        raise ValueError(f"not valid TOML: {e}") from e
+    if set(lock) != {"repository", "commit"}:
+        raise ValueError("must have exactly the keys 'repository' and 'commit'")
+    repository, commit = lock["repository"], lock["commit"]
+    if not isinstance(repository, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        raise ValueError("'repository' must be '<owner>/<name>'")
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ValueError("'commit' must be a full 40-digit lower-case commit id")
+    return repository, commit
+
+
+def stage_plans(work, plans_repo, plans_dir, lock_path, local=None):
+    """Put the plans the PR head implements at <work>/plans and return the commit staged there, or
+    "" when the tree could not be tied to a commit.
+
+    The commit is the one `plans.lock` pins at the PR head, in `plans_repo` — the repository the
+    operator named, never the one the lock names; a lock naming another repository stops the run.
+    Sources, in order: `plans_dir` when given (a git checkout is exported at the pinned commit; a
+    plain tree is copied as it is, and then the caller alone vouches that it is the pinned commit,
+    so "" is returned and the reviewers are told no commit); the `plans/` checkout of a `--local`
+    code checkout when it holds the pinned commit; else a fetch of that one commit from GitHub.
+    No `.git` is left in the workspace."""
+    dst = work / "plans"
+    pin = None
+    try:
+        repository, pin = read_plans_lock(lock_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        problem = f"{PLANS_LOCK} at the PR head is unusable ({e})"
+    else:
+        problem = ""
+        if repository != plans_repo:
+            die(f"{PLANS_LOCK} at the PR head names {repository}, not {plans_repo}; refusing to "
+                "stage plans from a repository other than --plans-repo.")
+
+    def export(checkout):
+        """Check `pin` out of a local git checkout into dst; False when it does not hold it."""
+        have = run(["git", "-C", str(checkout), "cat-file", "-e", f"{pin}^{{commit}}"],
+                   capture=True, quiet=True, allow_fail=True).returncode == 0
+        if not have:
+            return False
+        run(["git", "clone", "-q", "--no-checkout", str(checkout), str(dst)], quiet=True)
+        run(["git", "-C", str(dst), "checkout", "-q", pin], quiet=True)
+        shutil.rmtree(dst / ".git", ignore_errors=True)
+        return True
+
+    if plans_dir:
+        src = pathlib.Path(plans_dir)
+        if (src / ".git").exists():
+            if not pin:
+                die(f"{problem}; cannot tell which commit of --plans-dir to stage.")
+            if not export(src):
+                die(f"--plans-dir {plans_dir} does not hold commit {pin[:12]}, which {PLANS_LOCK} "
+                    "pins at the PR head; fetch it there first.")
+            return pin
+        stage_tree(src, dst)   # pre-staged plain tree (e.g. mounted into a network-restricted bubble)
+        print(f"note: --plans-dir {plans_dir} is not a git checkout, so the engine cannot check "
+              "that it is the commit the PR head pins; the reviewers are told no commit.",
+              file=sys.stderr)
+        return ""
+    if not pin:
+        die(f"{problem}; cannot stage the plans it implements.")
+    if local and (local / "plans" / ".git").exists() and export(local / "plans"):
+        return pin
+    dst.mkdir(parents=True, exist_ok=True)
+    run(["git", "init", "-q", str(dst)], quiet=True)
+    run(["git", "-C", str(dst), "remote", "add", "origin", f"https://github.com/{plans_repo}"],
+        quiet=True)
+    print(f"fetching {plans_repo} @ {pin[:12]} (the commit {PLANS_LOCK} pins)…", file=sys.stderr)
+    run(["git", "-C", str(dst), "fetch", "-q", "--depth", "1", "origin", pin], quiet=True)
+    run(["git", "-C", str(dst), "checkout", "-q", "FETCH_HEAD"], quiet=True)
+    shutil.rmtree(dst / ".git", ignore_errors=True)
+    return pin
 
 
 def stage_tree(src, dst, *, ignore_extra=()):
-    """Copy a pre-staged input tree (roadmap / upstream source) into the workspace. symlinks=True so a symlink
+    """Copy a pre-staged input tree (the plans) into the workspace. symlinks=True so a symlink
     in the staged tree is copied AS a symlink, never dereferenced — a malicious/stray link can't pull
     host files into the reviewer workspace (and transcripts). Skip .git and heavy non-source dirs so a
     plain dev checkout doesn't blow disk/time. Fail loudly instead of tracebacking."""
@@ -123,19 +190,19 @@ def stage_tree(src, dst, *, ignore_extra=()):
 
 
 def resolve_repo_dir(explicit):
-    """Locate a EpsilonEridaniReview checkout providing rubrics/ and runner/ — engine and rubrics
-    together, so they never drift. Order: --repo-dir, $EPSILONERIDANI_REVIEW_DIR, this source tree if it
+    """Locate a ProcyonReview checkout providing rubrics/ and runner/ — engine and rubrics
+    together, so they never drift. Order: --repo-dir, $PROCYON_REVIEW_DIR, this source tree if it
     is a checkout, else a cached shallow clone refreshed each run."""
     def ok(p):
         p = pathlib.Path(p)
         return (p / "rubrics").is_dir() and (p / "runner" / "review.py").is_file()
 
-    for cand in (explicit, os.environ.get("EPSILONERIDANI_REVIEW_DIR"),
+    for cand in (explicit, os.environ.get("PROCYON_REVIEW_DIR"),
                  pathlib.Path(__file__).resolve().parent.parent):
         if cand and ok(cand):
             return pathlib.Path(cand).resolve()
 
-    clone = CACHE_DIR / "EpsilonEridaniReview"
+    clone = CACHE_DIR / "ProcyonReview"
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     if (clone / ".git").is_dir():
         run(["git", "-C", str(clone), "fetch", "-q", "--depth", "1", "origin", "main"], quiet=True)
@@ -149,7 +216,7 @@ def resolve_repo_dir(explicit):
 
 
 def engine_at(sha):
-    """A cached checkout of EpsilonEridaniReview pinned at `sha` — rubrics AND engine together, so a
+    """A cached checkout of ProcyonReview pinned at `sha` — rubrics AND engine together, so a
     shadow arm reruns exactly the code+rubrics of that commit, not main's engine on old rubrics."""
     dst = CACHE_DIR / "engines" / sha[:12]
     if not (dst / "rubrics").is_dir():
@@ -170,29 +237,25 @@ def gh_json(repo, pr, fields):
     return json.loads(r.stdout)
 
 
-def ci_build_status(meta, head):
-    """Assert a green build only for the reviewed head, across both GitHub status formats.
+def fetch_ci_checks(repo, pr, head, out):
+    """Write GitHub's record of the checks on the PR head to `out` and return its path, or "" when
+    it could not be read or the PR is no longer at `head`.
 
-    EpsilonEridani's workflow-pinned audit posts a StatusContext, whereas older builds used a
-    CheckRun. A pending or conflicting build entry must not become a trusted success.
-    """
-    if meta.get("headRefOid") != head:
+    The file is `gh pr view --json headRefOid,statusCheckRollup` verbatim — GitHub's own result,
+    not author input. The engine (runner/checks.py) turns it into the CI-status block the
+    reviewers are told to trust, so nothing is interpreted here, and a failure to fetch just means
+    the block is left out (the engine then asserts nothing about CI)."""
+    r = run(["gh", "pr", "view", str(pr), "--repo", repo, "--json", "headRefOid,statusCheckRollup"],
+            capture=True, quiet=True, allow_fail=True)
+    if r.returncode != 0:
         return ""
-    statuses = []
-    for c in (meta.get("statusCheckRollup") or []):
-        # Discriminate on `__typename`, the way review.yml and sweep.status_states do, so the
-        # two vocabularies never cross-read. Older `gh` that omits it falls back to the field
-        # shape; the two node types carry disjoint keys, so that stays unambiguous.
-        kind = c.get("__typename")
-        if kind == "StatusContext":
-            if c.get("context") == "build":
-                statuses.append((c.get("state") or "").lower())
-        elif kind == "CheckRun":
-            if c.get("name") == "build":
-                statuses.append((c.get("conclusion") or "").lower())
-        elif (c.get("name") or c.get("context")) == "build":
-            statuses.append((c.get("conclusion") or c.get("state") or "").lower())
-    return "success" if statuses and all(s == "success" for s in statuses) else ""
+    try:
+        if json.loads(r.stdout).get("headRefOid") != head:
+            return ""
+    except (ValueError, AttributeError):
+        return ""
+    out.write_text(r.stdout)
+    return str(out)
 
 
 def pr_ref_oids(repo, pr):
@@ -289,7 +352,7 @@ def local_verdict_line(store, pr, rubrics):
 def fetch_thread_replies(repo, pr):
     """Gather author replies on the per-rubric review threads from GitHub, keyed by rubric, so a
     re-review audits the author's contest rather than re-judging the diff blind. A thread root
-    carries a `<!--epsiloneridani-rubric:NAME-->` marker; a reply is any review comment whose
+    carries a `<!--procyon-rubric:NAME-->` marker; a reply is any review comment whose
     `in_reply_to_id` points at such a root.
 
     Paginated (`--paginate --jq '.[]'` emits one compact comment per line — a bare --paginate would
@@ -297,7 +360,7 @@ def fetch_thread_replies(repo, pr):
     page one. Each reply keeps its monotonic `id` (the dedupe/watermark key), its `ts`, and the
     thread `root_id` (so a re-review can answer in-thread even with a fresh/cross-machine store that
     has not recorded the root). Our own comments are dropped by MARKER, never by author login: a
-    contest answer carries `epsiloneridani-reply:` and a thread root carries `epsiloneridani-rubric:`; filtering by
+    contest answer carries `procyon-reply:` and a thread root carries `procyon-rubric:`; filtering by
     a poster login would wrongly drop a contest from someone who happens to share that login."""
     r = run(["gh", "api", "--paginate", "--jq", ".[]",
              f"/repos/{repo}/pulls/{pr}/comments?per_page=100"],
@@ -313,7 +376,7 @@ def fetch_thread_replies(repo, pr):
     root_rubric = {}
     for c in comments:
         if c.get("in_reply_to_id") is None:
-            m = re.search(r"epsiloneridani-rubric:([a-z][a-z-]*?)\s*-->", c.get("body", ""))
+            m = re.search(r"procyon-rubric:([a-z][a-z-]*?)\s*-->", c.get("body", ""))
             if m:
                 root_rubric[c["id"]] = m.group(1)
     replies = {}
@@ -323,7 +386,7 @@ def fetch_thread_replies(repo, pr):
         if not rubric:
             continue
         body = c.get("body", "") or ""
-        if "epsiloneridani-reply:" in body or "epsiloneridani-rubric:" in body:
+        if "procyon-reply:" in body or "procyon-rubric:" in body:
             continue  # our own contest answer / a nested root — never a fresh contest
         replies.setdefault(rubric, []).append(
             {"id": c.get("id"), "ts": c.get("created_at", ""), "root_id": root,
@@ -501,12 +564,17 @@ def coordinate(repo, pr, head, avail, submitted_by):
 
 def main():
     ap = argparse.ArgumentParser(
-        prog="epsiloneridani-review",
-        description="Run the Epsilon Eridani AI review on a PR using your own claude/codex subscription.")
+        prog="procyon-review",
+        description="Run the Procyon AI review on a PR using your own claude/codex subscription.")
     ap.add_argument("pr", help="PR number to review")
     ap.add_argument("--repo", default=DEFAULT_CODE_REPO, help="code repo (owner/name)")
-    ap.add_argument("--roadmap-repo", default=DEFAULT_ROADMAP_REPO)
-    ap.add_argument("--rubrics", default="", help="comma-separated subset (default: all)")
+    ap.add_argument("--plans-repo", default=DEFAULT_PLANS_REPO,
+                    help="the plans repository (owner/name). The reviewers get it at the commit "
+                         f"the PR head pins in {PLANS_LOCK}; a lock naming another repository "
+                         "stops the run")
+    ap.add_argument("--rubrics", default="",
+                    help="comma-separated subset (default: every rubric of the table in "
+                         "rubrics/README.md, in that order)")
     ap.add_argument("--mode", default="commit", choices=["commit", "manual"],
                     help="commit (default): re-run only unresolved rubrics, carry prior approvals "
                          "forward as ♻️ (stale) until the PR is otherwise clean, then sweep them; "
@@ -525,28 +593,24 @@ def main():
                          "kiro uses an exact --kiro-model and is explicit-only (never auto-drawn). "
                          "Default: every auto-drawn reviewer you "
                          "have available (claude, codex)")
-    ap.add_argument("--claude-model", default=os.environ.get("EPSILONERIDANI_CLAUDE_MODEL") or None,
-                    help="exact direct-Claude model; overrides EPSILONERIDANI_CLAUDE_MODEL. "
+    ap.add_argument("--claude-model", default=os.environ.get("PROCYON_CLAUDE_MODEL") or None,
+                    help="exact direct-Claude model; overrides PROCYON_CLAUDE_MODEL. "
                          "Unset: keep the selected engine's default. Model must be priced in "
                          "runner/prices.json (e.g. claude-fable-5-1)")
-    ap.add_argument("--agy-model", default=os.environ.get("EPSILONERIDANI_AGY_MODEL") or None,
-                    help="exact agy model; overrides EPSILONERIDANI_AGY_MODEL. "
+    ap.add_argument("--agy-model", default=os.environ.get("PROCYON_AGY_MODEL") or None,
+                    help="exact agy model; overrides PROCYON_AGY_MODEL. "
                          "Unset: keep the selected engine's default.")
     ap.add_argument("--kiro-model", default="gpt-5.6-sol",
                     help="exact Kiro model (default: gpt-5.6-sol; e.g. claude-opus-5)")
-    ap.add_argument("--no-upstream", action="store_true",
-                    help="skip fetching the pinned upstream sources (Mathlib, Physlib, TauCeti: every "
-                         "direct dependency of the PR's manifest); faster, reuse checks weaker")
-    ap.add_argument("--roadmap-dir", default="",
-                    help="use a pre-staged roadmap tree (copied into the workspace) instead of cloning "
-                         "--roadmap-repo. For sandboxes whose network can't reach a second repo "
-                         "(e.g. a repo-scoped review bubble): stage the roadmap on the host and mount it.")
-    ap.add_argument("--upstream-dir", action="append", default=[], metavar="NAME=PATH",
-                    help="use a pre-staged source tree for the direct dependency NAME (its name in "
-                         "lake-manifest.json, e.g. mathlib=/srv/mathlib4) instead of fetching it; "
-                         "repeatable. Same motivation as --roadmap-dir; ignored with --no-upstream.")
+    ap.add_argument("--plans-dir", default="",
+                    help="use a pre-staged plans tree instead of fetching --plans-repo. For "
+                         "sandboxes whose network can't reach a second repo (e.g. a repo-scoped "
+                         "review bubble): stage the plans on the host and mount them. A git "
+                         f"checkout is exported at the commit the PR head pins in {PLANS_LOCK} "
+                         "(it must hold that commit); a plain tree is copied as it is, and must "
+                         "already be that commit — the engine cannot check it")
     ap.add_argument("--repo-dir", default="",
-                    help="path to a EpsilonEridaniReview checkout (default: auto-detect / cached clone)")
+                    help="path to a ProcyonReview checkout (default: auto-detect / cached clone)")
     ap.add_argument("--local", default="", metavar="DIR",
                     help="review the COMMITTED HEAD of the local checkout DIR (on the PR's branch) "
                          "against its merge base with the PR's base, instead of the PR head on "
@@ -566,32 +630,42 @@ def main():
                     help="abort unless the PR head matches this commit (a prefix is fine). Use it "
                          "right after a push so a propagation lag can't make the review run against "
                          "a stale head")
+    ap.add_argument("--archive", action="store_true",
+                    help="write durable archive records of this run to <store>/outbox. Off by "
+                         "default: Procyon has no data repository to publish them in. Implied "
+                         "by --shadow")
     ap.add_argument("--no-archive", action="store_true",
-                    help="skip writing durable archive records (and the EpsilonEridaniData sync). "
-                         "Default: every run is archived to <store>/outbox and synced")
+                    help="write no archive records. This is the default; the flag is accepted so "
+                         "a caller can say so explicitly, and it overrides --archive")
     ap.add_argument("--no-sync", action="store_true",
-                    help="archive records to <store>/outbox but do NOT push them to EpsilonEridaniData. "
-                         "Use when a trusted caller drains the outbox afterwards with --sync-only, "
-                         "e.g. a network-restricted review bubble whose host syncs for it.")
+                    help="with --archive: leave the records in <store>/outbox and do NOT push "
+                         "them to the data repository. Use when a trusted caller drains the "
+                         "outbox afterwards with --sync-only, e.g. a network-restricted review "
+                         "bubble whose host syncs for it.")
     ap.add_argument("--sync-only", action="store_true",
-                    help="do not review: just drain <store>/outbox into EpsilonEridaniData and exit "
-                         "(nonzero exit on push failure). Pairs with a prior --no-sync run.")
+                    help="do not review: just drain <store>/outbox into the data repository and "
+                         "exit (nonzero exit on push failure; an empty outbox is a success). "
+                         "Pairs with a prior --archive --no-sync run.")
+    ap.add_argument("--data-repo", default=os.environ.get("PROCYON_DATA_REPO", ""),
+                    help="the data repository (owner/name) the archive sync pushes to. There is "
+                         "no default (none exists for Procyon; $PROCYON_DATA_REPO can name one): "
+                         "without it, archived records stay in the outbox")
     ap.add_argument("--submitted-by", default="",
                     help="GitHub login to stamp on records as the publisher (metadata only — NOT "
                          "part of any record's content identity/hash). Default: the gh-authenticated "
                          "login, or $GITHUB_ACTOR in CI.")
     ap.add_argument("--data-dir", default="",
-                    help="EpsilonEridaniData checkout the archive sync pushes through "
-                         "(default: a cached clone under the cache dir)")
+                    help="checkout of the data repository the archive sync pushes through "
+                         "(default: a cached clone of --data-repo under the cache dir)")
     ap.add_argument("--shadow", action="store_true",
                     help="run an A/B arm: same PR, same diff, but the results are only archived "
-                         "to EpsilonEridaniData — nothing is posted and the production review state is "
-                         "untouched (scratch store). Requires --label; combine with --reviewer "
-                         "and/or --rubrics-sha to vary the arm")
+                         "— nothing is posted and the production review state is untouched "
+                         "(scratch store). Requires --label; combine with --reviewer and/or "
+                         "--rubrics-sha to vary the arm")
     ap.add_argument("--label", default="",
                     help="shadow arm label, recorded as arm=shadow:<label> on every record")
     ap.add_argument("--rubrics-sha", default="",
-                    help="run the rubrics AND engine pinned at this EpsilonEridaniReview commit "
+                    help="run the rubrics AND engine pinned at this ProcyonReview commit "
                          "(a cached per-SHA checkout), instead of the floating main")
     ap.add_argument("--no-coordinate", action="store_true",
                     help="skip the review-in-progress marker. By default a contributing run (one that "
@@ -609,12 +683,12 @@ def main():
     if not a.kiro_model or a.kiro_model.lower().startswith("auto"):
         die(f"--kiro-model needs an exact model id, not Kiro Auto: {a.kiro_model!r}")
 
-    # A whitespace-only EPSILONERIDANI_CLAUDE_MODEL is easy to produce from a CI variable and is
+    # A whitespace-only PROCYON_CLAUDE_MODEL is easy to produce from a CI variable and is
     # truthy, so normalise here rather than letting it reach the engine and fail as an
-    # unpriced model only after workspace setup and the Mathlib fetch.
+    # unpriced model only after workspace setup.
     a.claude_model = (a.claude_model or "").strip() or None
 
-    # --sync-only: no review, just drain an existing store's outbox into EpsilonEridaniData and exit. The
+    # --sync-only: no review, just drain an existing store's outbox into the data repository and exit. The
     # host runs this after a --no-sync review (e.g. a bubble) to publish with its own creds. Loud:
     # `run` (no allow_fail) exits nonzero if archive.py sync fails after its retries.
     if a.sync_only:
@@ -623,12 +697,16 @@ def main():
             die("--sync-only requires --store <dir>.")
         outbox = pathlib.Path(a.store) / "outbox"
         if not outbox.is_dir() or not any(p.is_file() for p in outbox.rglob("*")):
-            print("epsiloneridani-review --sync-only: outbox empty; nothing to sync")
+            print("procyon-review --sync-only: outbox empty; nothing to sync")
             return
+        if not a.data_repo and not a.data_dir:
+            die("--sync-only has records to publish but no data repository: pass --data-repo "
+                "owner/name (none is configured by default). The records stay in the outbox.")
         repo_dir = engine_at(a.rubrics_sha) if a.rubrics_sha else resolve_repo_dir(a.repo_dir)
-        data_dir = a.data_dir or str(CACHE_DIR / "data" / "EpsilonEridaniData")
+        data_dir = a.data_dir or str(CACHE_DIR / "data" / a.data_repo.replace("/", "__"))
         run([sys.executable, str(repo_dir / "runner" / "archive.py"), "sync",
-             "--store", str(a.store), "--data-dir", data_dir])
+             "--store", str(a.store), "--data-dir", data_dir,
+             *(["--data-repo", a.data_repo] if a.data_repo else [])])
         return
 
     # Who published this review (metadata only). Auto-detect unless the caller set it (incl. empty).
@@ -646,6 +724,8 @@ def main():
         die("--shadow and --post are mutually exclusive: shadow arms are never posted.")
     if a.shadow and a.no_archive:
         die("--shadow without archiving is pure spend; drop --no-archive.")
+    # Archiving is opt-in. A shadow arm exists only to be archived, so it turns it on.
+    archive_on = (a.archive or a.shadow) and not a.no_archive
     if a.shadow and a.no_sync:
         die("--shadow with --no-sync archives to the cache, not <store>/outbox, so a host-side "
             "--sync-only could not drain it; a shadow arm syncs itself — drop --no-sync.")
@@ -659,6 +739,7 @@ def main():
         # A pre-push check must not touch shared review state: no ledger, no archive record, no
         # in-progress marker on the PR, and every requested rubric runs (no block halt).
         a.no_archive = a.no_sync = a.no_coordinate = a.fresh = True
+        archive_on = False
         a.mode = "manual"
 
     need("git", "Install git.")
@@ -716,7 +797,7 @@ def main():
           + (f" (pinned @ {a.rubrics_sha[:12]})" if a.rubrics_sha else ""), file=sys.stderr)
 
     work = pathlib.Path(a.workdir) if a.workdir else pathlib.Path(tempfile.mkdtemp(
-        prefix=f"epsiloneridani-review-{a.pr}-"))
+        prefix=f"procyon-review-{a.pr}-"))
     work.mkdir(parents=True, exist_ok=True)
     print(f"workspace: {work}", file=sys.stderr)
 
@@ -738,9 +819,9 @@ def main():
             "propagated to the API yet; re-run in a moment to avoid reviewing a stale commit.")
 
     # De-contend concurrent reviewers BEFORE the expensive workspace setup + inference. Only for a
-    # contributing run (one that posts or archives): a pure read-only dry run (--no-archive, no --post)
+    # contributing run (one that posts or archives): a pure read-only dry run (no --post, no --archive)
     # touches nothing, and a shadow arm deliberately re-reviews the same diff, so both opt out.
-    if (a.post or not a.no_archive) and not a.shadow and not a.no_coordinate:
+    if (a.post or archive_on) and not a.shadow and not a.no_coordinate:
         avail = coordinate(a.repo, a.pr, head, avail, a.submitted_by)
         if not avail:
             if not a.keep and not a.workdir:
@@ -769,22 +850,17 @@ def main():
          "--paths-out", str(work / "paths.z")])
     if diff.returncode != 0:
         die(f"could not compute the diff of PR #{a.pr} ({diff.returncode})")
-    # CI's build-check conclusion for this head — GitHub's own result (trusted, not author input).
-    # Passed to the engine so the prompt can assert the code compiles; best-effort (a fetch failure
-    # just leaves it blank, and the engine then injects nothing).
-    ci_build = ""
-    try:
-        if local:
-            raise LookupError("an unpushed commit has no CI result")
-        build_meta = gh_json(a.repo, a.pr, "headRefOid,statusCheckRollup")
-        ci_build = ci_build_status(build_meta, head)
-    except Exception:
-        ci_build = ""
+    # The checks GitHub reports on this head — its own result (trusted, not author input). Passed
+    # to the engine, which tells the reviewers exactly which checks ran and how each concluded;
+    # best-effort (a fetch failure leaves it out, and the engine then asserts nothing about CI).
+    # An unpushed commit has no CI result.
+    ci_checks = "" if local else fetch_ci_checks(a.repo, a.pr, head, work / "ci_checks.json")
     meta = gh_json(a.repo, a.pr, "title,body")
     (work / "pr_desc.txt").write_text(
         f"# {meta.get('title','')}\n\n{meta.get('body','') or ''}\n")
 
-    # Reviewer workspace: PR source at head, roadmap, optional upstream sources. No .git, no creds.
+    # Reviewer workspace: PR source at head, and the plans at the commit that head pins. No .git,
+    # no creds.
     if local:
         # The commit exists only in DIR: clone it from there (no network), at exactly `head`.
         run(["git", "clone", "-q", "--no-checkout", str(local), str(work / "code")], quiet=True)
@@ -795,56 +871,7 @@ def main():
         run(["git", "-C", str(work / "code"), "fetch", "-q", "--depth", "1", "origin", head], quiet=True)
         run(["git", "-C", str(work / "code"), "checkout", "-q", head], quiet=True)
     shutil.rmtree(work / "code" / ".git", ignore_errors=True)
-    if a.roadmap_dir:   # pre-staged (e.g. mounted into a network-restricted bubble); copy, don't clone
-        stage_tree(a.roadmap_dir, work / "roadmap")
-    else:
-        run(["git", "clone", "-q", "--depth", "1", f"https://github.com/{a.roadmap_repo}",
-             str(work / "roadmap")])
-        shutil.rmtree(work / "roadmap" / ".git", ignore_errors=True)
-
-    upstream_args = []
-    if not a.no_upstream:
-        # Every direct dependency (Mathlib, Physlib, TauCeti) at its pinned commit, so the reuse
-        # and naming rubrics can grep all of them: a replacement for new material may live in any.
-        # Revs come from the PR head's own manifest here (local trusted use); CI instead pins
-        # them from the base repo to avoid evaluating attacker-controlled manifests.
-        manifest = work / "code" / "lake-manifest.json"
-        deps = direct_dependencies(manifest.read_text()) if manifest.is_file() else []
-        staged = {}
-        if local:
-            # The checkout normally has every dependency's source under .lake/packages at the pins
-            # being reviewed: stage those instead of fetching. A dependency missing there (say, a
-            # checkout that never ran `lake exe cache get`) is fetched below as in a normal run.
-            for dep in deps:
-                pkg = local / ".lake" / "packages" / dep["name"]
-                if pkg.is_dir():
-                    staged[dep["name"]] = str(pkg)
-        for spec in a.upstream_dir:
-            name, _, path = spec.partition("=")
-            if not name or not path:
-                die(f"--upstream-dir expects NAME=PATH, got {spec!r}")
-            staged[name] = path
-        unknown = sorted(set(staged) - {dep["name"] for dep in deps})
-        if unknown:
-            die(f"--upstream-dir names no direct dependency of the PR's manifest: {unknown}")
-        if not deps:
-            print("note: no direct dependencies in lake-manifest.json; skipping upstream sources.",
-                  file=sys.stderr)
-        for dep in deps:
-            dst = work / "upstream" / dep["name"]
-            if dep["name"] in staged:   # pre-staged (e.g. mounted into a network-restricted bubble)
-                stage_tree(staged[dep["name"]], dst,
-                           ignore_extra=(".lake", "build", ".cache", ".elan"))
-            else:
-                dst.mkdir(parents=True, exist_ok=True)
-                run(["git", "init", "-q", str(dst)], quiet=True)
-                run(["git", "-C", str(dst), "remote", "add", "origin", dep["url"]], quiet=True)
-                print(f"fetching {dep['name']} source @ {dep['rev'][:12]} (for reuse/grep)…",
-                      file=sys.stderr)
-                run(["git", "-C", str(dst), "fetch", "-q", "--depth", "1", "origin", dep["rev"]],
-                    quiet=True)
-                run(["git", "-C", str(dst), "checkout", "-q", "FETCH_HEAD"], quiet=True)
-            upstream_args += ["--upstream-path", f"{dep['name']}=upstream/{dep['name']}"]
+    plans_sha = stage_plans(work, a.plans_repo, a.plans_dir, work / "code" / PLANS_LOCK, local)
 
     # The store (ledger of scoreboard/thread comment ids + per-rubric verdicts) is PERSISTENT and
     # lives outside the throwaway workspace, so a re-review edits the same scoreboard and threads in
@@ -877,14 +904,14 @@ def main():
     # Shadow outbox lives under the PERSISTENT store, not the throwaway scratch one: if the
     # sync at the end fails, the records must survive the workspace cleanup for a later sync.
     outbox_store = (CACHE_DIR / "store" / a.repo.replace("/", "__")) if a.shadow else store
-    outbox = "" if a.no_archive else str(outbox_store / "outbox")
+    outbox = str(outbox_store / "outbox") if archive_on else ""
     plan = work / "post_plan.json"
     cmd = [sys.executable, str(repo_dir / "runner" / "review.py"),
            "--repo", a.repo, "--pr", str(a.pr), "--mode", "manual" if a.shadow else a.mode,
            *(["--shadow", "--arm", f"shadow:{a.label}"] if a.shadow else []),
            "--rubrics-dir", str(repo_dir / "rubrics"), "--tool-cwd", str(work),
-           "--code-path", "code", "--roadmap-path", "roadmap",
-           *upstream_args,
+           "--code-path", "code", "--plans-path", "plans", "--plans-repo", a.plans_repo,
+           *(["--plans-sha", plans_sha] if plans_sha else []),
            "--diff-file", str(work / "diff.txt"), "--paths-file", str(work / "paths.z"),
            "--pr-desc-file", str(work / "pr_desc.txt"),
            "--store", str(store), "--head-sha", head, "--base-sha", base,
@@ -892,7 +919,7 @@ def main():
            "--rubrics-sha", rub_sha, *(["--rubrics-sha-approx"] if rub_approx else []),
            *(["--archive-dir", outbox] if outbox else []),
            *(["--submitted-by", a.submitted_by] if a.submitted_by else []),
-           "--ci-build", ci_build or "", "--auth", a.auth,
+           *(["--ci-checks-file", ci_checks] if ci_checks else []), "--auth", a.auth,
            "--providers", providers, "--daily-budget", "1000000", "--no-post",
            "--kiro-model", a.kiro_model,
            "--max-rounds-per-day", str(a.max_rounds_per_day),
@@ -954,17 +981,22 @@ def main():
         print("dry run — nothing posted. Re-run with --post to publish this review.",
               file=sys.stderr)
 
-    # Drain the archive outbox into EpsilonEridaniData. Best-effort by design: a push outage keeps the
-    # records in <store>/outbox, and the next run (or `archive.py sync` / `--sync-only`) lands them.
-    # --no-sync skips this push: the records stay in the outbox for a trusted caller (the worker
-    # host) to drain with --sync-only, which is how a network-restricted bubble publishes.
+    # Drain the archive outbox into the data repository. Best-effort by design: a push outage keeps
+    # the records in <store>/outbox, and the next run (or `archive.py sync` / `--sync-only`) lands
+    # them. --no-sync skips this push: the records stay in the outbox for a trusted caller (the
+    # worker host) to drain with --sync-only, which is how a network-restricted bubble publishes.
     if outbox and not a.no_sync and pathlib.Path(outbox).is_dir():
-        data_dir = a.data_dir or str(CACHE_DIR / "data" / "EpsilonEridaniData")
-        r = run([sys.executable, str(repo_dir / "runner" / "archive.py"), "sync",
-                 "--store", str(outbox_store), "--data-dir", data_dir], allow_fail=True)
-        if r.returncode != 0:
-            print("note: archive sync failed; records remain in the outbox and will sync "
-                  "on a later run.", file=sys.stderr)
+        if not a.data_repo and not a.data_dir:
+            print(f"note: no data repository configured (--data-repo); the archive records stay "
+                  f"in {outbox}.", file=sys.stderr)
+        else:
+            data_dir = a.data_dir or str(CACHE_DIR / "data" / a.data_repo.replace("/", "__"))
+            r = run([sys.executable, str(repo_dir / "runner" / "archive.py"), "sync",
+                     "--store", str(outbox_store), "--data-dir", data_dir,
+                     *(["--data-repo", a.data_repo] if a.data_repo else [])], allow_fail=True)
+            if r.returncode != 0:
+                print("note: archive sync failed; records remain in the outbox and will sync "
+                      "on a later run.", file=sys.stderr)
 
     if not a.keep and not a.workdir:
         shutil.rmtree(work, ignore_errors=True)
