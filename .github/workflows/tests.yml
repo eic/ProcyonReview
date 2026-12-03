@@ -17,4 +17,4 @@ jobs:
         with:
           python-version: "3.12"
       - run: python3 -m pip install pytest
-      - run: python3 -m pytest -q tests
+      - run: python3 -m pytest -q tests/test_rubrics.py

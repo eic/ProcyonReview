@@ -1,15 +1,15 @@
 # Running these rubrics with the EpsilonEridaniReview engine
 
-This repository holds rubrics only. The review engine — the runner that assembles a reviewer
-workspace, dispatches one agent per rubric, reads verdicts through a one-time marker, and posts
-the scoreboard — is the one in
+The review engine — the runner that assembles a reviewer workspace, dispatches one agent per
+rubric, reads verdicts through a one-time marker, and posts the scoreboard — is the one in
 [EpsilonEridaniReview](https://github.com/eic/EpsilonEridaniReview). The rubrics keep the
 engine's contract: an agent prompt is `rubrics/_common.md` followed by `rubrics/<name>.md`, and
 the output is the engine's JSON verdict object.
 
-The engine is not yet project-neutral. The list below is what stands between it and Procyon,
-found by reading the engine at commit `64c033894d50fe5b9ec82ca5a227b98a5ba004d3`. None of these
-changes has been made; they are for the engine's maintainers.
+`runner/` in this repository is an unmodified copy of that engine at commit
+`64c033894d50fe5b9ec82ca5a227b98a5ba004d3`, to be adapted here. The list below is what stands
+between it and Procyon, found by reading the engine at that commit. None of these changes has
+been made yet.
 
 ## Already parametrised
 

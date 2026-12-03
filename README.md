@@ -29,10 +29,12 @@ block, and draws the boundaries between them.
 
 ## The engine
 
-This repository contains no review engine. The rubrics are written to the prompt and output
-contract of the engine in [EpsilonEridaniReview](https://github.com/eic/EpsilonEridaniReview);
-[`docs/engine-integration.md`](docs/engine-integration.md) lists the options that already point
-that engine at Procyon and the changes it still needs before it can review a Procyon PR.
+`runner/`, the `tests/test_*.py` files other than `tests/test_rubrics.py`, `pyproject.toml`,
+`REVIEWING.md` and `SECURITY.md` are an unmodified copy of the review engine of
+[EpsilonEridaniReview](https://github.com/eic/EpsilonEridaniReview) at commit
+`64c033894d50fe5b9ec82ca5a227b98a5ba004d3`. The copy is not adapted yet: it still targets
+EpsilonEridani and must not be run on a Procyon pull request.
+[`docs/engine-integration.md`](docs/engine-integration.md) lists what the adaptation has to change.
 
 ## Changing a rubric
 
@@ -43,7 +45,7 @@ the two tables of `rubrics/README.md` current; the `tests` check fails when the 
 the rubric files disagree.
 
 ```bash
-python3 -m pytest -q tests
+python3 -m pytest -q tests/test_rubrics.py
 ```
 
 ## Status
@@ -52,4 +54,5 @@ python3 -m pytest -q tests
   no Procyon analysis exists yet. Expect them to change once they are.
 - `docs/mechanical-layer.md` — what CI is designed to establish before review. The checks
   themselves live in the code repo, whose README records which are live.
+- `runner/` — an unmodified copy of the EpsilonEridaniReview engine; not adapted, not to be run.
 - `docs/engine-integration.md` — the open work on the engine side.
