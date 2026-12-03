@@ -12,10 +12,11 @@ that they run on every pull request.
 
 ## How review works
 
-Reviewers run only after a PR's CI is green. Each PR is then judged by several independent
-agents, one per angle, which post `approve` / `request_changes` / `block` verdicts with evidence.
-Only the integrity angles may block, and a `block` halts the round: blocked work gets reworked or
-abandoned, so the remaining rubrics wait until the block clears.
+Reviewers are meant to run only after a PR's CI is green. The engine does not enforce that; it
+tells the agents which checks ran on the reviewed commit and how each concluded. Each PR is judged
+by several independent agents, one per angle, which post `approve` / `request_changes` / `block`
+verdicts with evidence. Only the integrity angles may block, and a `block` halts the round:
+blocked work gets reworked or abandoned, so the remaining rubrics wait until the block clears.
 
 The agents are read-only. They cannot run the workflow, so everything they judge they judge from
 the code, the plan, and the committed text tables of the CI sample; see
@@ -23,18 +24,27 @@ the code, the plan, and the committed text tables of the CI sample; see
 
 ## Rubrics
 
-Each agent's prompt is [`rubrics/_common.md`](rubrics/_common.md) followed by its angle file.
+Each agent's prompt is [`rubrics/_common.md`](rubrics/_common.md), the pull request's context, and
+then its angle file.
 [`rubrics/README.md`](rubrics/README.md) lists the thirteen angles in review order, says which can
 block, and draws the boundaries between them.
 
 ## The engine
 
-`runner/`, the `tests/test_*.py` files other than `tests/test_rubrics.py`, `pyproject.toml`,
-`REVIEWING.md` and `SECURITY.md` are an unmodified copy of the review engine of
-[EpsilonEridaniReview](https://github.com/eic/EpsilonEridaniReview) at commit
-`64c033894d50fe5b9ec82ca5a227b98a5ba004d3`. The copy is not adapted yet: it still targets
-EpsilonEridani and must not be run on a Procyon pull request.
-[`docs/engine-integration.md`](docs/engine-integration.md) lists what the adaptation has to change.
+`runner/` is the review engine: it builds the read-only workspace (the code at the PR head and the
+plans at the commit that head pins), tells the agents which CI checks ran and how each concluded,
+dispatches one agent per rubric, and renders the scoreboard. It was copied from
+[EpsilonEridaniReview](https://github.com/eic/EpsilonEridaniReview) and adapted to Procyon;
+[`docs/engine-integration.md`](docs/engine-integration.md) records what changed, what was removed
+and what is not enabled. It runs from a command line ([`REVIEWING.md`](REVIEWING.md)):
+
+```bash
+procyon-review 42            # review pull request 42 of eic/Procyon and print the verdicts
+procyon-review 42 --post     # also post them, under your own GitHub login
+```
+
+No workflow runs it, there is no review bot, and nothing merges automatically.
+[`SECURITY.md`](SECURITY.md) is the threat model.
 
 ## Changing a rubric
 
@@ -48,11 +58,19 @@ the rubric files disagree.
 python3 -m pytest -q tests/test_rubrics.py
 ```
 
+The engine's own tests are the other files of `tests/`, each a script:
+
+```bash
+for t in tests/test_*.py; do [ "$t" = tests/test_rubrics.py ] || python3 "$t" || echo "FAILED $t"; done
+```
+
 ## Status
 
 - `rubrics/` — the per-angle prompts. Written; not yet exercised on a real pull request, because
   no Procyon analysis exists yet. Expect them to change once they are.
 - `docs/mechanical-layer.md` — what CI is designed to establish before review. The checks
   themselves live in the code repo, whose README records which are live.
-- `runner/` — an unmodified copy of the EpsilonEridaniReview engine; not adapted, not to be run.
-- `docs/engine-integration.md` — the open work on the engine side.
+- `runner/` — the engine, adapted and covered by tests that stub the model and GitHub. It has
+  not yet reviewed a real Procyon pull request.
+- `docs/engine-integration.md` — what the engine is, and what is not enabled: the review bot,
+  review and merge workflows, the archive.

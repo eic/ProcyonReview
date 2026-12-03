@@ -23,13 +23,21 @@ under `reference/full/`.
 
 The rubrics do not hard-code the list above. `_common.md` tells each agent to rely on exactly
 what the runner's CI-status block reports and to treat anything the block does not state as not
-established. The block must therefore be generated from the checks that actually ran on the
-reviewed head. This matters while the layer is being built: which checks are live is recorded
-in the code repo's README, and an agent must not be told that a check ran when it did not. A
-check that runs in the code repo's CI but is not yet passed to the agents is, for them, a check
-that did not run: `_common.md` accordingly gives the `reference/ci/` tables the standing of
-CI-verified output only when the CI-status block reports the reference-regeneration check, and
-of an author's claim otherwise.
+established. The block is therefore generated from the checks that actually ran on the reviewed
+head (`runner/checks.py`; [`engine-integration.md`](engine-integration.md)): it lists the name
+and conclusion of every check GitHub reports on that commit, and nothing a check did not
+conclude. This matters while the layer is being built: which checks are live is recorded in the
+code repo's README, and an agent must not be told that a check ran when it did not.
+
+In the code repository's CI the rows above are two kinds of check. `build` runs the lint, the
+tests and the layout-and-pin check; `reproduce (<Area>/<Name>)`, one per analysis, is the
+reference regeneration. The block names `build` and its conclusion without saying what it runs:
+an agent that needs to know reads the workflow file in the code checkout. For the tables it is
+explicit, because `_common.md` gives the `reference/ci/` tables of an analysis the standing of
+CI-verified output only when the block states that CI regenerated them and found them equal, and
+of an author's claim otherwise. The block states that for an analysis only when its `reproduce`
+check passed on the reviewed head, and not at all for a pull request that changes files outside
+the AI-owned paths, since such a pull request can change what the checks run.
 
 ## Why the rubrics differ from EpsilonEridani's
 
