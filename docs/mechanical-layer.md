@@ -25,10 +25,11 @@ The rubrics do not hard-code the list above. `_common.md` tells each agent to re
 what the runner's CI-status block reports and to treat anything the block does not state as not
 established. The block must therefore be generated from the checks that actually ran on the
 reviewed head. This matters while the layer is being built: which checks are live is recorded
-in the code repo's README, and an agent must not be told that a check ran when it did not. At
-the time of writing the reference-regeneration check and the trusted pipeline are specified but
-not built; `_common.md` accordingly gives the `reference/ci/` tables the standing of CI-verified
-output only when the CI-status block reports that check, and of an author's claim otherwise.
+in the code repo's README, and an agent must not be told that a check ran when it did not. A
+check that runs in the code repo's CI but is not yet passed to the agents is, for them, a check
+that did not run: `_common.md` accordingly gives the `reference/ci/` tables the standing of
+CI-verified output only when the CI-status block reports the reference-regeneration check, and
+of an author's claim otherwise.
 
 ## Why the rubrics differ from EpsilonEridani's
 
