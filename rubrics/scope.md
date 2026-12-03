@@ -28,6 +28,11 @@ supplies something a specific target needs. A valid claim names the plan as
 - **Nothing beyond the plan.** An observable, a figure, a cut, a systematic source or a
   comparison that the plan does not ask for is off-plan even when it sits in the right directory
   and is plausibly interesting. `block`, and say that a human must add it to the plan first.
+- **A declared stack gap is not a licence.** An entry in `procyon/stack_gaps.yaml` says that
+  code stands in for something the shared EIC software lacks; it does not put that code in
+  scope. The stand-in must still be what a named target, or a prerequisite of one, requires.
+  A capability built because upstream ought to have it, with no target that needs it, is
+  off-plan: `block`.
 - **Shared-library material needs a consumer.** A function added to the shared library is in
   scope when a target in this PR or on `main` uses it, or the plan says the target's output
   belongs there.

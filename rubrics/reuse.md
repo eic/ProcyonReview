@@ -43,6 +43,38 @@ upstream reconstruction, so that systematic variations can be propagated through
 target, not a duplicate. It still has to be validated against the upstream quantity exactly as
 the plan specifies, and used only for the purpose the plan gives it.
 
+## Stand-ins for what the stack lacks
+
+Where the shared EIC software lacks a capability a target needs, the analysis builds it, and
+declares it in `procyon/stack_gaps.yaml` so that a human can ask the upstream project for the
+shared version (`analyses/README.md` of the code repo defines the declaration; the plans
+checkout holds the register of requests in `StackRequests/requests.yaml`, where the pinned
+commit has one). Hold a PR that adds or changes such code to this:
+
+- **Is it a gap at all?** Search the staged sources and the plan's inputs for the capability
+  before accepting the declaration. If the pinned stack provides it, the stand-in is a
+  duplicate: `block`, as above, and the declaration goes with it.
+- **Is every stand-in declared?** New code that does what a reconstruction algorithm, a
+  data-model quantity, or a tool of the container would do for every analysis, and is not in
+  `procyon/stack_gaps.yaml`, is `request_changes`: name the code and where the shared version
+  would belong. Code specific to one analysis, or shared only among Procyon's analyses, is not a
+  gap, and declaring it is itself a finding.
+- **Is the declaration true?** `paths` lists the whole stand-in and nothing that would stay if
+  the stack provided the capability. `summary` and `interface` describe what the code does, in
+  the stack's own names for collections and types, and state no result. `validation` points at
+  what actually tests it. `needed_by` names targets that need it. A declaration that would
+  mislead the upstream maintainer who reads the request drawn from it is `request_changes`.
+- **Is it shaped to be replaced?** The stand-in sits behind one interface, in one place, so that
+  adopting the upstream version deletes it and changes its callers in one line each. A stand-in
+  smeared through the analysis is `request_changes`.
+- **Has the stack caught up?** If the register records the request as `delivered`, and the plan
+  at the pinned commit pins a release that carries the capability and tells the analysis to
+  consume it, the stand-in must be gone in this PR: `block` while it remains. A `delivered`
+  entry alone, with the plan not yet amended, changes nothing: the plan decides what runs.
+
+No finding may ask the author to file anything upstream, to edit the register, or to wait for
+an upstream project. Those are human acts.
+
 ## Rejecting it
 
 Every finding must name the located replacement and say exactly how to use it: the function,
