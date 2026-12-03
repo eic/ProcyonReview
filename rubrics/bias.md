@@ -39,6 +39,11 @@ Read the diff of `reference/ci/` as evidence of what the change did to the resul
   failing check deleted instead of reported; a "representative" subset shown in place of all.
 - A result that moved in `reference/ci/` under a change whose stated purpose has nothing to do
   with it.
+- A cross-check made to pass. Where the plan's `stack` block has an analysis-level stand-in
+  compared with the shared software's implementation, the equivalence criteria were fixed before
+  the second version existed. A PR that changes either side, the events compared, or the
+  definition of the quantity, and thereby brings a failing comparison within its bound, must say
+  which plan statement the old code violated. Without that, `block`.
 
 ## Blinding
 

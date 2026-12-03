@@ -67,10 +67,30 @@ commit has one). Hold a PR that adds or changes such code to this:
 - **Is it shaped to be replaced?** The stand-in sits behind one interface, in one place, so that
   adopting the upstream version deletes it and changes its callers in one line each. A stand-in
   smeared through the analysis is `request_changes`.
-- **Has the stack caught up?** If the register records the request as `delivered`, and the plan
-  at the pinned commit pins a release that carries the capability and tells the analysis to
-  consume it, the stand-in must be gone in this PR: `block` while it remains. A `delivered`
-  entry alone, with the plan not yet amended, changes nothing: the plan decides what runs.
+- **Does the source follow the plan?** The stack's version arrives in stages, which the register
+  records (`released`, `in_container`, `in_campaign`); the plan's `stack` block decides what the
+  targets run at the pinned commit. Read the entry for the gap's id and hold the workflow to it:
+
+  | Plan entry | The PR must |
+  | --- | --- |
+  | none, or `source: stand_in` | run the stand-in |
+  | `source: in_workflow` | run the stack's implementation from the plan's container on an input the plan lists, and read the collections `replacement` names |
+  | `source: campaign` | read those collections from the campaign's output, and compute the capability nowhere |
+  | `cross_check: true` | run both on the same events and emit every `equivalence` quantity in `acceptance/stack.<id>.yaml` |
+
+  A workflow that takes the capability from anywhere else is `block`: ahead of the plan (the
+  stack's version because a newer container or campaign has it), behind it (the stand-in after
+  the plan moved on), or deciding by itself (testing whether the collection or the algorithm is
+  there). A register stage the plan has not adopted changes nothing.
+- **Is the stand-in gone when the plan says so?** Once the plan's entry has `source` other than
+  `stand_in` and `cross_check: false`, the stand-in is a duplicate of the stack. A PR that moves
+  `plans.lock` to such a plan and leaves the stand-in, a use of it by that plan's targets, or its
+  declaration is `block`. With `transition: keep` the stand-in stays, and the plan says why.
+- **Is the cross-check a comparison?** Both versions run on the same events, and the equivalence
+  quantity is computed from their two outputs as the plan's README defines it. A quantity
+  computed from one version only, restricted to events where the two agree, or defined in the
+  code to be within the bound, is `block`. A cross-check that fails is reported, not repaired:
+  a stand-in or a selection altered until the two agree is a finding for the bias agent as well.
 
 No finding may ask the author to file anything upstream, to edit the register, or to wait for
 an upstream project. Those are human acts.
