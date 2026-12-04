@@ -5,6 +5,11 @@ from __future__ import annotations
 import pathlib
 import re
 
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "runner"))
+import render  # noqa: E402
+
 RUBRICS = pathlib.Path(__file__).resolve().parents[1] / "rubrics"
 DOCS = RUBRICS.parent / "docs"
 ROW = re.compile(r"^\| \[`(?P<name>[a-z-]+)`\]\((?P<file>[a-z-]+\.md)\) \| .+ \| (?P<block>yes|no)\b")
@@ -59,6 +64,7 @@ def test_common_protocol_keeps_the_engine_contract():
     common = (RUBRICS / "_common.md").read_text(encoding="utf-8")
     for needle in ('"verdict": "approve" | "request_changes" | "block"', '"findings"',
                    '"file"', '"line"', '"issue"', '"fix"', '"evidence"',
+                   '"owner": ' + " | ".join(f'"{owner}"' for owner in render.OWNERS),
                    "one-time verdict marker", "## Untrusted input"):
         assert needle in common, needle
 

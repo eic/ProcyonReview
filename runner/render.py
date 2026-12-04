@@ -5,7 +5,7 @@ Run as a script (runner/ on sys.path), so imports are flat siblings, not package
 import datetime, hashlib, json, pathlib, re
 
 from pricing import fmt_tok
-from verdict import newest_reply_id, state_of
+from verdict import newest_reply_id, posts_review_thread, state_of
 
 
 def rubrics_fingerprint(rubrics_dir):
@@ -34,6 +34,27 @@ def sanitize(text, limit=2000):
     t = re.sub(r"<!--.*?(-->|$)", "", str(text), flags=re.S)
     t = "".join(ch for ch in t if ch == "\n" or ord(ch) >= 32)
     return t[:limit]
+
+
+
+# Who can act on a finding. A reviewer names one per finding (rubrics/_common.md); anything it
+# does not name, or names outside this list, is the author's. The value reaches a comment only
+# through this list, so model text cannot enter the marker namespace by it.
+OWNERS = ("author", "plan", "stack", "input", "environment", "framework")
+NEEDS = {"plan": "a plan amendment", "stack": "the shared EIC software", "input": "the datasets",
+         "environment": "the environment", "framework": "a human-owned part of Procyon"}
+
+
+def owner_of(finding):
+    owner = (finding or {}).get("owner") if isinstance(finding, dict) else None
+    return owner if isinstance(owner, str) and owner in OWNERS else "author"
+
+
+
+def needs_of(cf):
+    """The distinct owners among a rubric's findings, in the order of OWNERS."""
+    found = {owner_of(f) for f in ((cf or {}).get("findings") or [])}
+    return [owner for owner in OWNERS if owner in found]
 
 
 
@@ -94,8 +115,11 @@ def render_thread(cf, prov=None):
              f"`{cf.get('provider')}/{cf.get('model')}`", "", sanitize(cf.get("summary", "")), ""]
     for f in (cf.get("findings") or []):
         loc = sanitize((f.get("file") or "") + (f":{f['line']}" if f.get("line") else ""), 300)
+        owner = owner_of(f)
         lines.append(f"- {('`' + loc + '` — ') if loc else ''}{sanitize(f.get('issue', ''))}"
-                     + (f" _Fix:_ {sanitize(f['fix'])}" if f.get("fix") else ""))
+                     + (f" _Fix:_ {sanitize(f['fix'])}" if f.get("fix") else "")
+                     + (f" _Needs:_ {NEEDS[owner]} (`{owner}`), not a change by the author."
+                        if owner != "author" else ""))
     if not cf.get("findings"):
         lines.append("(no parseable verdict this round)")
     lines.append("\nReply in this thread to contest a finding; that re-runs **only** this rubric and "
@@ -184,6 +208,12 @@ def render_scoreboard(candidates, state_map, head_sha, overall, budget_note, cos
         # has the complete verdict without re-deriving it from the rendered table. green == approved
         # at head_sha; anything else is not mergeable.
         states={r: state_of(state_map.get(r), head_sha) for r in candidates},
+        # Who can act on the findings of each rubric that holds an adverse verdict. A worker reads
+        # it to tell a pull request its author can fix from one that waits on a plan amendment, the
+        # stack, the datasets, the environment or the framework. A rubric with no entry is the author's.
+        needs={r: needs_of(state_map.get(r)) for r in candidates
+               if posts_review_thread(state_of(state_map.get(r), head_sha))
+               and (state_map.get(r) or {}).get("findings")} or None,
         # The highest author-reply comment id adjudicated across all rubrics. GitHub comment ids are
         # monotonic, so the worker can trigger a contest re-review precisely on `newest_reply_id >
         # replies_through` — second-resolution timestamps would conflate two replies in one second.

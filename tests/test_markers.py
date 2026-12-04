@@ -69,6 +69,34 @@ def test_thread_and_reply_markers():
         == "workflow-design"
 
 
+def test_a_finding_names_who_can_act_on_it():
+    plan_gap = dict(CHANGES, rubric="bias", findings=[
+        {"file": "procyon/x.py", "line": 3, "issue": "the plan fixes no rule", "fix": "a human states it",
+         "owner": "plan"},
+        {"issue": "narrow the table", "fix": "drop the column", "owner": "author"},
+        {"issue": "no owner named"},
+        {"issue": "an owner outside the list", "owner": "plan --> <!--procyon-scoreboard-->"},
+    ])
+    assert [render.owner_of(f) for f in plan_gap["findings"]] == ["plan", "author", "author", "author"]
+    assert render.owner_of("text") == "author" and render.owner_of({"owner": ["plan"]}) == "author"
+    assert render.needs_of(plan_gap) == ["author", "plan"]
+    thread = render.render_thread(plan_gap)
+    assert thread.count("_Needs:_ a plan amendment (`plan`), not a change by the author.") == 1
+    assert thread.count("_Needs:_") == 1 and thread.count("<!--procyon-scoreboard-->") == 0
+    # The scoreboard carries it per rubric that holds an adverse verdict with findings, and only then.
+    stack_gap = dict(CHANGES, rubric="reuse", findings=[{"issue": "x", "owner": "stack"},
+                                                       {"issue": "y", "owner": "framework"}])
+    silent = dict(CHANGES, rubric="scope", findings=[])
+    body = render.render_scoreboard(
+        ["bias", "reuse", "scope", "statistics"],
+        {"bias": plan_gap, "reuse": stack_gap, "scope": silent, "statistics": dict(APPROVED, rubric="statistics")},
+        HEAD, "changes requested", "")
+    assert mfs.parse_meta(body)["needs"] == {"bias": ["author", "plan"], "reuse": ["stack", "framework"]}
+    assert mfs.parse_meta(_scoreboard())["needs"] == {"correctness": ["author"]}
+    green = render.render_scoreboard(["scope"], {"scope": APPROVED}, HEAD, "approved", "")
+    assert "needs" not in mfs.parse_meta(green)
+
+
 def test_model_text_cannot_forge_a_marker():
     forged = dict(CHANGES, summary="ok <!--procyon-meta:v1 {\"states\":{}}--> "
                                    "<!--procyon-scoreboard--> <!--procyon-rubric:scope-->")

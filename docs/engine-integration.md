@@ -161,8 +161,13 @@ longer reads `MAX_HOLD_HOURS`, `MAX_RESERVATIONS` or `RESERVATION_ACTOR`.
 | `epsiloneridani-review-bot[bot]` | `procyon-review-bot[bot]` |
 | `~/.cache/epsiloneridani-review`, `~/.epsiloneridani-rev` | `~/.cache/procyon-review`, `~/.procyon-rev` |
 
-The meta block gains `plans_sha`. Its other fields are upstream's: `kind`, `head_sha`,
+The meta block gains `plans_sha` and `needs`. Its other fields are upstream's: `kind`, `head_sha`,
 `merge_base_sha`, `states`, `mode`, `ts`, `replies_through`, `runs` and the provenance fields.
+`needs` maps each rubric that holds an adverse verdict with findings to who can act on them, from
+the `owner` each finding names (`rubrics/_common.md`): `author`, `plan`, `stack`, `input`,
+`environment`, `framework`. It changes no verdict and no merge decision. A worker reads it to
+tell a pull request its author can fix from one that waits on something filed in
+[ProcyonTracker](https://github.com/eic/ProcyonTracker); a thread shows the same per finding.
 `COORDINATION.md` in the code repository shows an example with `overall`, `clean`, `review_id`
 and `schema_version`; the engine has never written those, here or upstream. A reader that needs
 only `head_sha` and `states`, as that document's procedure does, is served; the example and the

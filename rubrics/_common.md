@@ -99,6 +99,30 @@ the pull request, and list them all in your review.
   concrete fix, and the evidence behind it. Where the finding is a disagreement with the plan,
   quote the plan's sentence or key.
 
+## Who can act on a finding
+
+Most findings are the author's to fix by pushing a commit. Some are not, because what would fix
+them is something a pull request in the code repository may not change. Name, for every finding,
+who can act on it, in `owner`:
+
+| `owner` | The fix is |
+| --- | --- |
+| `author` | a change to this pull request. The default; use it whenever a commit by the author can resolve the finding. |
+| `plan` | an amendment of the analysis plan: the plan is ambiguous, contradicts itself, or leaves open a choice the code had to make. |
+| `stack` | a capability of the shared EIC software (EICrecon, EDM4eic, the container's software, a campaign's output) that does not exist at the plan's pins. |
+| `input` | a dataset: missing, changed under its identifier, or unreadable. |
+| `environment` | the container image, CVMFS, a cluster or the network. |
+| `framework` | a human-owned part of Procyon: `scripts/`, `workflow/`, CI, `procyon.toml`, the rubrics, the review engine, the worker. |
+
+This changes who is asked, not the verdict. A finding that needs a plan amendment is still
+`request_changes` or `block`, exactly as your rubric says: the pull request does not merge on the
+strength of an open question. Do not use an owner other than `author` to soften a finding, and
+do not use it for something the author could do within the plan: narrowing the pull request to
+what does not depend on the open choice is the author's, and is a separate finding with owner
+`author` where it applies. Never ask the author to amend the plan, to file anything in an
+upstream project, or to change a human-owned path; say what a human must decide, and the options
+if you see them, without recommending one on the strength of a result.
+
 ## Contested findings
 
 When re-reviewing a contested finding, read the contributor's reply. If it quotes a conflicting
@@ -118,7 +142,8 @@ Return a single JSON object:
   "findings": [
     { "file": "<path, or empty if PR-wide>", "line": "<int; 0 if not line-specific>",
       "issue": "<what is wrong and where>", "fix": "<concrete suggestion>",
-      "evidence": "<the line, the plan's wording, or the reasoning behind the claim>" }
+      "evidence": "<the line, the plan's wording, or the reasoning behind the claim>",
+      "owner": "author" | "plan" | "stack" | "input" | "environment" | "framework" }
   ]
 }
 ```
